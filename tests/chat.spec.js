@@ -1,0 +1,127 @@
+﻿const { test, expect } = require('@playwright/test');
+const { io } = require('socket.io-client');
+async function ready(page) {
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Create room', exact: true })).toBeEnabled();
+}
+async function create(page, name, password) {
+  await page.getByRole('button', { name: 'Create room', exact: true }).click();
+  await page.locator('#createForm').getByLabel('Your name', { exact: true }).fill('Host');
+  await page.getByLabel('Room name', { exact: true }).fill(name);
+  if (password) { await page.getByLabel('Require a password').check(); await page.locator('#createForm').getByLabel('Room password', { exact: true }).fill(password); }
+  await page.locator('#confirmCreateRoom').click();
+  await expect(page.locator('#chat-view')).toBeVisible();
+}
+async function join(page, name, username, password) {
+  await page.getByRole('button', { name: 'Join room: ' + name, exact: true }).click();
+  await page.locator('#joinForm').getByLabel('Your name', { exact: true }).fill(username);
+  if (password) await page.locator('#joinForm').getByLabel('Room password', { exact: true }).fill(password);
+  await page.locator('#confirmJoinRoom').click();
+}
+for (const theme of ['light', 'dark']) {
+  for (const width of [320, 390, 1440]) {
+    test(theme + ' theme at ' + width + 'px: dialogs, layout, and long content', async ({ page }) => {
+      const errors = []; page.on('pageerror', error => errors.push(error.message));
+      await page.setViewportSize({ width, height: 850 });
+      await page.addInitScript(value => localStorage.setItem('theme', value), theme);
+      await ready(page);
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.getByRole('button', { name: 'Create room', exact: true }).click();
+      await expect(page.locator('#createUsername')).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#createRoomModal')).not.toBeVisible();
+      await create(page, 'A very long room name for tests');
+      await page.getByLabel('Message', { exact: true }).fill('A'.repeat(2000));
+      await page.getByRole('button', { name: 'Send message', exact: true }).click();
+      await expect(page.locator('.message')).toHaveCount(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const inputBox = await page.locator('#message-input').boundingBox();
+      expect(inputBox.y + inputBox.height).toBeLessThanOrEqual(850);
+      await page.getByRole('button', { name: 'Room details', exact: true }).click();
+      await expect(page.locator('#roomInfo')).toContainText('Host');
+      await page.keyboard.press('Escape');
+      await page.locator('#chat-view .js-theme-toggle').click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme === 'dark' ? 'light' : 'dark');
+      expect(errors).toEqual([]);
+    });
+  }
+}
+test('two people: private-room errors, safe messages, typing, clear, and host departure', async ({ browser }) => {
+  const hostContext = await browser.newContext(); const guestContext = await browser.newContext();
+  const host = await hostContext.newPage(); const guest = await guestContext.newPage();
+  try {
+    await ready(host); await ready(guest);
+    await create(host, 'Private team', 'correct');
+    await join(guest, 'Private team', 'Guest', 'wrong');
+    await expect(guest.locator('#joinForm .form-error')).toHaveText('That password is incorrect.');
+    await guest.locator('#joinForm').getByLabel('Room password', { exact: true }).fill('correct');
+    await guest.locator('#confirmJoinRoom').click();
+    await expect(guest.locator('#chat-view')).toBeVisible();
+    await host.getByLabel('Message', { exact: true }).fill('<img src=x onerror=alert(1)>');
+    await expect(guest.locator('#typingIndicator')).toHaveText('Host is typing…');
+    await host.getByRole('button', { name: 'Send message', exact: true }).click();
+    await expect(guest.locator('.message')).toHaveText(/<img src=x onerror=alert\(1\)>/);
+    await expect(guest.locator('#chat-box img')).toHaveCount(0);
+    await expect(guest.locator('#typingIndicator')).toBeEmpty();
+    await host.getByRole('button', { name: 'Clear messages on this device', exact: true }).click();
+    await host.getByRole('button', { name: 'Clear messages', exact: true }).click();
+    await expect(host.locator('.message')).toHaveCount(0);
+    await expect(guest.locator('.message')).toHaveCount(1);
+    await host.getByRole('button', { name: 'Leave room', exact: true }).click();
+    await host.getByRole('button', { name: 'Close room', exact: true }).click();
+    await expect(guest.locator('#lobby-view')).toBeVisible();
+    await expect(guest.locator('#notice')).toHaveText('The host left and closed this room.');
+    await expect(guest.locator('.room-card')).toHaveCount(0);
+  } finally { await hostContext.close(); await guestContext.close(); }
+});
+test('search preserves cards and long sessions keep only 300 rendered messages', async ({ page }) => {
+  await page.route('**/socket.io/socket.io.js', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: await response.text() + ';const realIO = io; window.io = (...args) => { const socket = realIO(...args); window.__chatSocket = socket; return socket; };' });
+  });
+  await ready(page);
+  const host = io('http://127.0.0.1:4175', { transports: ['websocket'] });
+  try {
+    await new Promise(resolve => host.on('connect', resolve));
+    await host.timeout(2000).emitWithAck('create-room', { roomName: 'Performance room', owner: 'Host', maxUsers: 10, isPrivate: false });
+    await expect(page.locator('.room-card')).toHaveCount(1);
+    await page.evaluate(() => { window.savedCard = document.querySelector('.room-card'); });
+    await page.getByRole('searchbox').fill('unmatched');
+    await expect(page.locator('#emptyTitle')).toHaveText('No matching rooms');
+    await page.getByRole('searchbox').clear();
+    expect(await page.evaluate(() => window.savedCard === document.querySelector('.room-card'))).toBe(true);
+    await join(page, 'Performance room', 'Guest');
+    await expect(page.locator('#chat-view')).toBeVisible();
+    // Exercise repeated renders without violating the server's message rate limit.
+    for (let i = 0; i < 20; i++) {
+      await host.timeout(2000).emitWithAck('chat-message', 'Message ' + i + ' ' + 'a'.repeat(100));
+    }
+    await expect(page.locator('.message')).toHaveCount(20);
+    // Feed a sustained-session fixture into the real renderer, without waiting for rate-limit windows.
+    await page.evaluate(async () => {
+      const handler = window.__chatSocket.listeners('room-message')[0];
+      for (let i = 0; i < 350; i++) handler({ type: 'user', username: 'Host', text: 'History ' + i, timestamp: Date.now() });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await expect(page.locator('.message')).toHaveCount(300);
+    await expect(page.locator('.message').last()).toContainText('History 349');
+    await page.locator('.chat-scroll').evaluate(element => { element.scrollTop = 0; });
+    const before = await page.locator('.chat-scroll').evaluate(element => element.scrollTop);
+    await page.evaluate(() => window.__chatSocket.listeners('room-message')[0]({ type: 'user', username: 'Host', text: 'New while reading', timestamp: Date.now() }));
+    await expect(page.locator('#newMessages')).toBeVisible();
+    expect(await page.locator('.chat-scroll').evaluate(element => element.scrollTop)).toBeLessThanOrEqual(before);
+    await page.locator('#newMessages').click();
+    await expect(page.locator('#newMessages')).not.toBeVisible();
+    await host.timeout(2000).emitWithAck('leave-room');
+    await expect(page.locator('#lobby-view')).toBeVisible();
+  } finally { host.disconnect(); }
+});
+test('reconnection returns safely to the lobby', async ({ page, context }) => {
+  await ready(page); await create(page, 'Reconnect test');
+  await context.setOffline(true);
+  await expect(page.locator('#message-input')).toBeDisabled();
+  await context.setOffline(false);
+  await expect(page.locator('#lobby-view')).toBeVisible({ timeout: 15000 });
+  await expect(page.locator('#createRoomBtn')).toBeEnabled();
+});
