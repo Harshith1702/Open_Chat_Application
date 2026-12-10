@@ -27,6 +27,8 @@
   let sessionVersion = 0;
   let incomingChain = Promise.resolve();
   let accessAttempt = 0;
+  let accessBusy = false;
+  let displayVersion = 0;
   let confirmCallback = null;
 
   function notify(text) {
@@ -62,7 +64,7 @@
     return new Promise((resolve, reject) => {
       if (!socket.connected) return reject(new Error('Connection lost. Please wait for reconnection.'));
       socket.timeout(5000).emit(event, data, (error, result) => {
-        if (error) reject(new Error('No response yet. Check your connection and try again.'));
+        if (error) reject(Object.assign(new Error('No response yet. Check your connection and try again.'), { code: 'REQUEST_TIMEOUT' }));
         else if (result?.error) reject(new Error(result.error));
         else resolve(result);
       });
@@ -130,6 +132,7 @@
   $('roomsList').addEventListener('click', event => {
     const card = event.target.closest('.room-card');
     if (!card || card.disabled) return;
+    if (accessBusy) { notify('The previous room request is still finishing. Please try again shortly.'); return; }
     selectedRoom = rooms.get(card.dataset.roomId);
     if (!selectedRoom) return;
     accessAttempt++;
@@ -142,6 +145,7 @@
     $('joinUsername').focus();
   });
   function openCreate() {
+    if (accessBusy) { notify('The previous room request is still finishing. Please try again shortly.'); return; }
     accessAttempt++;
     $('createForm').reset();
     $('createUsername').value = username;
@@ -154,14 +158,22 @@
     event.preventDefault();
     const form = event.currentTarget;
     const button = form.querySelector('.form-submit');
-    if (button.disabled) return;
+    if (button.disabled || accessBusy) return;
+    accessBusy = true;
+    $('createRoomBtn').disabled = true;
     const label = button.textContent;
     button.disabled = true;
     button.textContent = 'Unlocking…';
     form.querySelector('.form-error').textContent = '';
     try { await action(); }
-    catch (error) { if (!currentRoom) pendingKey = null; form.querySelector('.form-error').textContent = error.message; }
-    finally { button.disabled = false; button.textContent = label; }
+    catch (error) {
+      if (!currentRoom) {
+        pendingKey = null;
+        if (error.code === 'REQUEST_TIMEOUT') { socket.disconnect(); socket.connect(); notify('The room request expired. Reconnect and try again.'); }
+      }
+      form.querySelector('.form-error').textContent = error.message;
+    }
+    finally { accessBusy = false; button.disabled = false; button.textContent = label; $('createRoomBtn').disabled = !socket.connected; }
   }
   $('createForm').addEventListener('submit', event => submitRoom(event, async () => {
     const attempt = accessAttempt;
@@ -261,6 +273,7 @@
     input.focus();
   });
   function resetMessages() {
+    displayVersion++;
     cancelAnimationFrame(pendingFrame);
     pendingFrame = 0;
     messageQueue = [];
@@ -281,6 +294,10 @@
     $('roomPassword').value = '';
     $('joinPassword').value = '';
     currentRoom = null;
+    selectedRoom = null;
+    $('roomInfo').replaceChildren();
+    $('roomTitle').textContent = '';
+    $('roomSubtitle').textContent = '';
     resetMessages();
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
     chatView.hidden = true;
@@ -305,11 +322,14 @@
     const owner = currentRoom?.owner === username;
     confirmAction(owner ? 'Close this room?' : 'Leave this room?', owner ? 'You are the host. This will end the conversation for everyone.' : 'Your messages on this screen will be cleared.', owner ? 'Close room' : 'Leave room', async () => {
       if (!socket.connected) { showLobby(); return; }
+      const exited = new Promise((resolve, reject) => socket.timeout(5000).emit('leave-room', error => error ? reject(new Error('The room exit could not be confirmed.')) : resolve()));
+      showLobby();
+      const exitVersion = sessionVersion;
       try {
-        // No payload: the server accepts the acknowledgement as its first argument.
-        await new Promise((resolve, reject) => socket.timeout(5000).emit('leave-room', error => error ? reject(new Error('Could not leave. Please try again.')) : resolve()));
-        showLobby();
-      } catch (error) { notify(error.message); }
+        await exited;
+      } catch (error) {
+        if (sessionVersion === exitVersion) { socket.disconnect(); socket.connect(); notify(error.message + ' Connection reset.'); }
+      }
     });
   });
   $('clearChatBtn').addEventListener('click', () => confirmAction('Clear your messages?', 'This only clears messages on this device. Other people keep their messages.', 'Clear messages', () => { resetMessages(); notify('Messages cleared on this device.'); }));
@@ -382,18 +402,19 @@
   socket.on('room-message', msg => {
     if (!currentRoom) return;
     if (msg.type === 'system') { queueIncoming(msg); return; }
-    if (msg.senderId === socket.id && outgoing.has(msg.clientId)) {
+    if (msg.senderId === socket.id) {
       setDelivery(msg.clientId, 'sent');
       return;
     }
     const version = sessionVersion;
+    const display = displayVersion;
     const key = roomKey;
     const id = currentRoom.id;
     incomingChain = incomingChain.then(async () => {
-      if (version !== sessionVersion || !key) return;
+      if (version !== sessionVersion || display !== displayVersion || !key) return;
       const text = await RoomCrypto.decrypt(key, msg, id);
-      if (version === sessionVersion && key === roomKey) queueIncoming({ ...msg, text });
-    }).catch(() => { if (version === sessionVersion) notify('A message could not be verified and was not shown.'); });
+      if (version === sessionVersion && display === displayVersion && key === roomKey) queueIncoming({ ...msg, text });
+    }).catch(() => { if (version === sessionVersion && display === displayVersion) notify('A message could not be verified and was not shown.'); });
   });
   socket.on('rooms-list', list => {
     const incoming = new Set(list.map(room => room.id));
@@ -404,7 +425,7 @@
   socket.on('room-changed', room => { rooms.set(room.id, room); upsertCard(room); filterRooms(); });
   socket.on('room-removed', id => { cards.get(id)?.remove(); cards.delete(id); rooms.delete(id); filterRooms(); });
   socket.on('joined-room', room => {
-    if (!pendingKey) {
+    if (!pendingKey || (!createDialog.open && !joinDialog.open)) {
       socket.emit('leave-room');
       showLobby();
       notify('The room could not be unlocked. Please join again.');
@@ -432,7 +453,7 @@
   socket.on('room-deleted', id => { if (currentRoom?.id === id) { showLobby(); notify('The host left and closed this room.'); } });
   function connectionState(connected) {
     document.querySelectorAll('.connection-status').forEach(status => { status.textContent = connected ? 'Connected' : 'Reconnecting…'; status.classList.toggle('connected', connected); });
-    $('createRoomBtn').disabled = !connected;
+    $('createRoomBtn').disabled = !connected || accessBusy;
     input.disabled = !connected || !currentRoom || !roomKey;
     $('send-btn').disabled = !connected || !input.value.trim();
     for (const [id, card] of cards) card.disabled = !connected || rooms.get(id).userCount >= rooms.get(id).maxUsers;

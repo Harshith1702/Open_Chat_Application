@@ -7,8 +7,8 @@ const RoomCrypto = require('../uiLayer/room-crypto');
 const { once } = require('node:events');
 const password = 'correct horse room test';
 const request = (socket, event, data) => socket.timeout(3000).emitWithAck(event, data);
-async function fixture(t) {
-  const { server, io } = createChatServer();
+async function fixture(t, options) {
+  const { server, io } = createChatServer(options);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const baseURL = 'http://127.0.0.1:' + server.address().port;
   const clients = []; const secrets = new Map(); const membership = new Map(); const wire = [];
@@ -141,4 +141,74 @@ test('Web Crypto authenticates message data and uses non-exportable room keys', 
   const bytes = Buffer.from(message.ciphertext, 'base64'); bytes[0] ^= 1;
   await assert.rejects(() => RoomCrypto.decrypt(b.key, { ...message, ciphertext: bytes.toString('base64') }, 'room'));
   await assert.rejects(() => RoomCrypto.derive('short', salt));
+});
+
+test('unrelated and opaque browser origins cannot connect through either transport', async t => {
+  const f = await fixture(t);
+  for (const origin of ['https://untrusted.example', 'null', f.baseURL + '/fake-path']) {
+    const socket = connect(f.baseURL, { autoConnect: false, transports: ['websocket'], extraHeaders: { Origin: origin }, reconnection: false, timeout: 2000 });
+    const denied = once(socket, 'connect_error'); socket.connect(); await denied; socket.disconnect();
+    const response = await fetch(f.baseURL + '/socket.io/?EIO=4&transport=polling', { headers: { Origin: origin } });
+    assert.equal(response.status, 403);
+  }
+  const sameOrigin = connect(f.baseURL, { autoConnect: false, transports: ['websocket'], extraHeaders: { Origin: f.baseURL }, reconnection: false });
+  const accepted = once(sameOrigin, 'connect'); sameOrigin.connect(); await accepted; sameOrigin.disconnect();
+});
+
+test('static routing and response policies do not expose server files or saved sessions', async t => {
+  const f = await fixture(t);
+  const response = await fetch(f.baseURL);
+  const csp = response.headers.get('content-security-policy');
+  assert.ok(csp.includes("script-src 'self'")); assert.ok(csp.includes("frame-ancestors 'none'"));
+  assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  assert.ok(!csp.includes('unsafe-inline')); assert.ok(!csp.includes('unsafe-eval'));
+  assert.equal(response.headers.get('x-powered-by'), null);
+  for (const path of ['/.env', '/.git/config', '/rtrpServer.js', '/package.json', '/SECURITY.md', '/docs/report.docx', '/..%2FrtrpServer.js']) {
+    const hidden = await fetch(f.baseURL + path); assert.ok([400, 403, 404].includes(hidden.status), path + ' unexpectedly exposed');
+  }
+  const handshake = await fetch(f.baseURL + '/socket.io/?EIO=4&transport=polling');
+  assert.equal(handshake.headers.get('cache-control'), 'no-store');
+});
+
+test('listing and event floods are bounded without breaking another connection', async t => {
+  const f = await fixture(t); const flood = await f.client(); const healthy = await f.client();
+  let lists = 0; flood.on('rooms-list', () => lists++);
+  for (let i = 0; i < 30; i++) flood.emit('list-rooms');
+  await f.create(flood, 'Flood fixture'); assert.ok(lists <= 9);
+  const disconnected = once(flood, 'disconnect');
+  for (let i = 0; i < 300; i++) flood.emit('unknown-event', i);
+  await disconnected;
+  assert.deepEqual(await f.create(healthy, 'Healthy room'), { ok: true });
+  assert.deepEqual(await f.send(healthy, 'Still working'), { ok: true });
+});
+
+test('malformed and oversized socket payloads cannot crash or bypass the relay', async t => {
+  const f = await fixture(t); const host = await f.client(); const healthy = await f.client(); await f.create(host);
+  for (const value of [null, [], {}, 0, true, 'plain', { v: 1 }, { v: 1, iv: {}, ciphertext: [] }, { v: 1, clientId: '__proto__', iv: '!!!!', ciphertext: 'bad' }]) {
+    assert.ok((await request(host, 'chat-message', value)).error);
+  }
+  const gone = once(host, 'disconnect'); host.emit('chat-message', 'x'.repeat(20000)); await gone;
+  assert.deepEqual(await f.create(healthy, 'Surviving room'), { ok: true });
+  assert.deepEqual(await f.send(healthy, 'Server survived'), { ok: true });
+});
+
+test('the configured public deployment origin works behind a reverse proxy', async t => {
+  assert.throws(() => createChatServer({ externalUrl: 'javascript:alert(1)' }));
+  const publicOrigin = 'https://deployment.example';
+  const f = await fixture(t, { externalUrl: publicOrigin });
+  const socket = connect(f.baseURL, { autoConnect: false, transports: ['websocket'], extraHeaders: { Origin: publicOrigin, Host: 'internal-proxy:10000' }, reconnection: false, timeout: 2000 });
+  const ready = once(socket, 'connect'); socket.connect(); await ready; socket.disconnect();
+  const response = await fetch(f.baseURL);
+  assert.ok(response.headers.get('content-security-policy').includes('wss://deployment.example'));
+});
+
+test('rate-limited snapshots do not strand a returning user outside lobby updates', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client(); const newcomer = await f.client();
+  await f.create(host);
+  for (let i = 0; i < 30; i++) guest.emit('list-rooms');
+  await f.join(guest); await guest.timeout(3000).emitWithAck('leave-room');
+  const serverSocket = f.io.sockets.sockets.get(guest.id);
+  assert.ok(serverSocket.rooms.has('lobby')); assert.ok(serverSocket.data.listTimer);
+  const changed = once(guest, 'room-changed'); await f.create(newcomer, 'New lobby room');
+  assert.equal((await changed)[0].id, 'new lobby room');
 });

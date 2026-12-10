@@ -36,3 +36,15 @@ This project has not received an independent cryptographic security audit. Repor
 - Web Crypto: https://www.w3.org/TR/webcrypto/
 - Browser key derivation: https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey
 - PBKDF2 work factor: https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+
+## Audit follow-up: access boundaries and session cleanup
+
+The follow-up project review added explicit origin checks to both Socket.IO transports. A request with a browser Origin must use the same host or an explicitly configured ALLOWED_ORIGINS entry. Missing-Origin native clients remain possible and must still authenticate with the room verifier; Origin is not a replacement for room authentication. Opaque/malformed origins are rejected. Connection event volume, room-list refreshes, and typing broadcasts are bounded per connection. Excess snapshot requests are coalesced without removing lobby membership, so returning users still receive updates. This does not replace hosting-level connection limits or protection against distributed denial of service.
+
+Render's RENDER_EXTERNAL_URL is also accepted as the public origin, so reverse-proxy host rewriting does not block the hosted UI. Custom cross-origin frontends must be explicitly configured. See the [Socket.IO origin rules](https://socket.io/docs/v4/handling-cors), [browser CSP guidance](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP), and [Render's public URL variable](https://render.com/docs/environment-variables).
+
+The frontend uses an external theme initializer so a restrictive Content Security Policy can reject arbitrary inline/eval scripts, framing, object embedding, and fallback form submissions. Only frontend assets are exposed by Express; server files, environment files, Git metadata, and repository documents are outside its static root. HTTPS clients receive HSTS. Socket handshake/polling responses also use no-store.
+
+Leaving now clears local content and key references before waiting for a server acknowledgement. Clear-chat advances a display generation so queued decryption cannot restore cleared content; sender echoes do not recreate removed outgoing messages. Room titles and member details are cleared on exit. Create/join operations cannot overlap while an access request is pending; an expired pending access request resets the connection so a late response cannot install the wrong room key.
+
+Regression tests cover these boundaries, rejected malformed/oversized packets, continued service after rejected/flooding clients, hostile labels, browser script injection, delayed delivery/exit/decryption, and cancelled room access. A credential-pattern scan of tracked files, Office XML, and Git text history found no matching embedded private keys or provider tokens. Such scans are pattern-limited and do not establish that all historical artifacts or personal information are private. Documents/screenshots committed to the public GitHub repository remain public; application chat history is separate and is not committed.

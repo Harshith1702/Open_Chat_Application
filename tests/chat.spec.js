@@ -12,8 +12,12 @@ async function probeSocket(page) {
         window.__wirePackets = [];
         const originalOn = socket.on;
         socket.on = function(event, handler) {
+          if (event === 'joined-room') return originalOn.call(this, event, room => {
+            if (window.__delayAccess) setTimeout(() => { handler(room); window.__accessDelivered = true; }, 1000);
+            else handler(room);
+          });
           return originalOn.call(this, event, event === 'room-message' ? message => {
-            if (window.__delayDelivery && message.senderId === socket.id) setTimeout(() => handler(message), 1500);
+            if (window.__delayDelivery && message.senderId === socket.id) setTimeout(() => { handler(message); window.__echoDelivered = true; }, 1500);
             else handler(message);
           } : handler);
         };
@@ -26,6 +30,15 @@ async function probeSocket(page) {
               const callback = values[values.length - 1];
               values[values.length - 1] = (...reply) => setTimeout(() => callback(...reply), 1500);
             }
+          }
+          if (event === 'leave-room' && window.__delayExit) {
+            const callback = values[values.length - 1];
+            if (typeof callback === 'function') values[values.length - 1] = (...reply) => setTimeout(() => callback(...reply), 1500);
+          }
+          if ((event === 'create-room' || event === 'join-room') && window.__delayAccess) {
+            window.__accessSent = true;
+            const callback = values[values.length - 1];
+            values[values.length - 1] = (...reply) => setTimeout(() => callback(...reply), 1000);
           }
           return originalEmit.call(this, event, ...values);
         };
@@ -239,4 +252,79 @@ test('disconnect clears messages and drafts immediately; rejoining requires the 
   await context.setOffline(false);
   await expect(page.locator('#createRoomBtn')).toBeEnabled();
   await expect(page.locator('#chat-view')).not.toBeVisible();
+});
+
+test('cleared messages stay cleared when a delayed sender echo arrives', async ({ page }) => {
+  await probeSocket(page); await ready(page); await create(page, 'Clear echo test');
+  await page.evaluate(() => { window.__delayDelivery = true; });
+  await page.getByLabel('Message', { exact: true }).fill('Do not redisplay this'); await page.locator('#send-btn').click();
+  await page.locator('#clearChatBtn').click(); await page.getByRole('button', { name: 'Clear messages', exact: true }).click();
+  await expect(page.locator('#chat-box')).toBeEmpty();
+  await page.waitForFunction(() => window.__echoDelivered);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.locator('#chat-box')).toBeEmpty();
+});
+
+test('leaving clears local messages and private room details before the acknowledgement', async ({ page }) => {
+  await probeSocket(page); await ready(page); await create(page, 'Immediate exit');
+  await page.getByLabel('Message', { exact: true }).fill('Clear on exit'); await page.locator('#send-btn').click();
+  await page.evaluate(() => { window.__delayExit = true; });
+  await page.locator('#leaveRoomBtn').click(); await page.getByRole('button', { name: 'Close room', exact: true }).click();
+  await expect(page.locator('#lobby-view')).toBeVisible({ timeout: 500 });
+  await expect(page.locator('#chat-box')).toBeEmpty(); await expect(page.locator('#roomInfo')).toBeEmpty();
+  await expect(page.locator('#roomTitle')).toBeEmpty();
+});
+
+test('clearing cancels pending decryption so old content cannot reappear', async ({ page, browser }) => {
+  await ready(page); await create(page, 'Clear decrypt test');
+  const guestContext = await browser.newContext(); const guest = await guestContext.newPage();
+  try {
+    await ready(guest); await join(guest, 'Clear decrypt test', 'Guest'); await expect(guest.locator('#chat-view')).toBeVisible();
+    await guest.evaluate(() => {
+      const original = RoomCrypto;
+      window.RoomCrypto = { ...original, decrypt: async (...args) => {
+        window.__decryptStarted = true;
+        await new Promise(resolve => { window.__releaseDecrypt = resolve; });
+        const text = await original.decrypt(...args); window.__decryptFinished = true; return text;
+      } };
+    });
+    await page.getByLabel('Message', { exact: true }).fill('Queued private content'); await page.locator('#send-btn').click();
+    await guest.waitForFunction(() => window.__decryptStarted);
+    await guest.locator('#clearChatBtn').click(); await guest.getByRole('button', { name: 'Clear messages', exact: true }).click();
+    await guest.evaluate(() => window.__releaseDecrypt()); await guest.waitForFunction(() => window.__decryptFinished);
+    await guest.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(guest.locator('#chat-box')).toBeEmpty();
+  } finally { await guestContext.close(); }
+});
+
+test('cancelled room requests cannot overwrite a later room key', async ({ page }) => {
+  await probeSocket(page); await ready(page);
+  await page.evaluate(() => { window.__delayAccess = true; });
+  await page.locator('#createRoomBtn').click();
+  await page.locator('#createUsername').fill('Host'); await page.locator('#newRoomName').fill('Cancelled request');
+  await page.locator('#roomPassword').fill(testPassword); await page.locator('#confirmCreateRoom').click();
+  await page.waitForFunction(() => window.__accessSent);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#createRoomBtn')).toBeDisabled();
+  await page.waitForFunction(() => window.__accessDelivered);
+  await expect(page.locator('#createRoomBtn')).toBeEnabled();
+  await expect(page.locator('#chat-view')).not.toBeVisible();
+  await page.evaluate(() => { window.__delayAccess = false; });
+  await create(page, 'Fresh request');
+  await page.getByLabel('Message', { exact: true }).fill('Correct key after cancel'); await page.locator('#send-btn').click();
+  await expect(page.locator('.message-delivery')).toBeEmpty();
+  await expect(page.locator('#roomTitle')).toHaveText('Fresh request');
+});
+
+test('browser policy blocks injected scripts while hostile labels remain plain text', async ({ page }) => {
+  await ready(page);
+  await page.evaluate(() => {
+    const script = document.createElement('script'); script.textContent = 'window.__unexpectedScript = true'; document.head.append(script);
+  });
+  expect(await page.evaluate(() => window.__unexpectedScript)).toBeUndefined();
+  await create(page, '<img src=x onerror=alert(1)>');
+  await expect(page.locator('#roomTitle')).toHaveText('<img src=x onerror=alert(1)>');
+  await expect(page.locator('#roomTitle img')).toHaveCount(0);
+  await page.locator('#message-input').fill('Still able to send'); await page.locator('#send-btn').click();
+  await expect(page.locator('.message-delivery')).toBeEmpty();
 });
