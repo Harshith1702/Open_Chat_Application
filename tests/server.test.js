@@ -1,132 +1,144 @@
 ﻿const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { io: connect } = require('socket.io-client');
 const { createChatServer } = require('../rtrpServer');
+const RoomCrypto = require('../uiLayer/room-crypto');
 const { once } = require('node:events');
+const password = 'correct horse room test';
+const request = (socket, event, data) => socket.timeout(3000).emitWithAck(event, data);
 async function fixture(t) {
   const { server, io } = createChatServer();
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const clients = [];
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const baseURL = 'http://127.0.0.1:' + server.address().port;
+  const clients = []; const secrets = new Map(); const membership = new Map(); const wire = [];
+  io.on('connection', socket => socket.onAny((event, data) => wire.push({ event, data })));
   t.after(async () => { clients.forEach(client => client.disconnect()); await new Promise(resolve => io.close(resolve)); });
   async function client() {
-    const socket = connect('http://127.0.0.1:' + server.address().port, { autoConnect: false, transports: ['websocket'], reconnection: false });
-    clients.push(socket);
-    const ready = once(socket, 'rooms-list');
-    socket.connect();
-    await ready;
-    return socket;
+    const socket = connect(baseURL, { autoConnect: false, transports: ['websocket'], reconnection: false });
+    clients.push(socket); const ready = once(socket, 'rooms-list'); socket.connect(); await ready; return socket;
   }
-  return { io, server, client };
+  async function create(socket, name = 'Study room', extra = {}) {
+    const salt = RoomCrypto.createSalt(); const credentials = await RoomCrypto.derive(password, salt);
+    const id = name.toLowerCase();
+    const result = await request(socket, 'create-room', { roomName: name, owner: 'Host', maxUsers: 10, version: 1, salt, verifier: credentials.verifier, ...extra });
+    if (result.ok) { secrets.set(id, credentials); membership.set(socket.id, id); }
+    return result;
+  }
+  async function join(socket, id = 'study room', username = 'Guest', extra = {}) {
+    const result = await request(socket, 'join-room', { roomId: id, username, verifier: secrets.get(id)?.verifier, ...extra });
+    if (result.ok) membership.set(socket.id, id);
+    return result;
+  }
+  async function envelope(socket, text = 'Hello', clientId = randomUUID()) {
+    const id = membership.get(socket.id);
+    return RoomCrypto.encrypt(secrets.get(id).key, text, id, socket.id, clientId);
+  }
+  async function send(socket, text = 'Hello') { return request(socket, 'chat-message', await envelope(socket, text)); }
+  return { io, client, create, join, send, envelope, secrets, wire, baseURL };
 }
-const request = (socket, event, data) => socket.timeout(2000).emitWithAck(event, data);
-const create = (socket, name = 'Study room', extra = {}) => request(socket, 'create-room', { roomName: name, owner: 'Host', maxUsers: 10, isPrivate: false, password: '', ...extra });
-
-test('creation joins atomically, lobby gets a compact update, passwords never leave server', async t => {
-  const { client } = await fixture(t);
-  const host = await client();
-  const lobby = await client();
-  const changed = once(lobby, 'room-changed');
-  const joined = once(host, 'joined-room');
-  assert.deepEqual(await create(host, 'Private study', { isPrivate: true, password: 'never-publish-this' }), { ok: true });
-  const [room] = await joined;
-  const [summary] = await changed;
-  assert.equal(room.userCount, 1);
-  assert.equal(summary.userCount, 1);
-  assert.equal(summary.users, undefined);
-  assert.equal(room.password, undefined);
-  assert.equal(summary.password, undefined);
-  assert.equal(JSON.stringify(room).includes('never-publish-this'), false);
-  assert.equal(JSON.stringify(summary).includes('never-publish-this'), false);
+test('creation joins atomically; discovery exposes salt but no password, key, or join verifier', async t => {
+  const f = await fixture(t); const host = await f.client(); const lobby = await f.client();
+  const changed = once(lobby, 'room-changed'); const joined = once(host, 'joined-room');
+  assert.deepEqual(await f.create(host), { ok: true });
+  const [room] = await joined; const [summary] = await changed;
+  assert.equal(room.userCount, 1); assert.equal(summary.userCount, 1); assert.equal(summary.isPrivate, true);
+  assert.equal(summary.encryption.version, 1); assert.equal(summary.users, undefined);
+  for (const value of [room, summary]) {
+    assert.equal(value.password, undefined); assert.equal(value.verifier, undefined); assert.equal(value.key, undefined);
+    assert.equal(JSON.stringify(value).includes(password), false);
+    assert.equal(JSON.stringify(value).includes(f.secrets.get('study room').verifier), false);
+  }
 });
-test('malformed requests, invalid capacities, and private-room access fail without crashing', async t => {
-  const { client } = await fixture(t);
-  const host = await client(); const guest = await client();
+test('malformed, public, and legacy plaintext requests fail closed', async t => {
+  const f = await fixture(t); const host = await f.client();
   assert.ok((await request(host, 'create-room', null)).error);
-  assert.ok((await create(host, 'Invalid', { maxUsers: null })).error);
-  assert.ok((await create(host, 'Invalid', { maxUsers: 2.5 })).error);
-  await create(host, 'Secret', { isPrivate: true, password: 'correct' });
-  assert.ok((await request(guest, 'join-room', { roomId: 'secret', username: 'Guest', password: 'wrong' })).error);
-  assert.deepEqual(await request(guest, 'join-room', { roomId: 'secret', username: 'Guest', password: 'correct' }), { ok: true });
-  assert.ok((await request(guest, 'join-room', { roomId: 'secret', username: 'Other', password: 'correct' })).error);
-  assert.ok((await request(guest, 'chat-message', { text: 'invalid' })).error);
-  assert.ok((await request(guest, 'chat-message', 'a'.repeat(2001))).error);
+  assert.ok((await f.create(host, 'Invalid', { maxUsers: null })).error);
+  assert.ok((await f.create(host, 'Invalid', { maxUsers: 2.5 })).error);
+  assert.ok((await f.create(host, 'Invalid', { isPrivate: false })).error);
+  assert.ok((await f.create(host, 'Invalid', { password })).error);
+  await f.create(host);
+  assert.ok((await request(host, 'chat-message', 'Readable plaintext')).error);
+  assert.ok((await request(host, 'chat-message', { text: 'Readable plaintext', clientId: randomUUID() })).error);
+  assert.ok((await request(host, 'chat-message', { ...await f.envelope(host), iv: 'bad' })).error);
+  assert.ok((await request(host, 'chat-message', { ...await f.envelope(host), clientId: '' })).error);
 });
-test('room capacity and case-insensitive usernames are enforced', async t => {
-  const { client } = await fixture(t);
-  const host = await client(); const guest = await client(); const third = await client();
-  await create(host, 'Small', { maxUsers: 2 });
-  assert.ok((await request(guest, 'join-room', { roomId: 'small', username: 'host' })).error);
-  await request(guest, 'join-room', { roomId: 'small', username: 'Guest' });
-  assert.ok((await request(third, 'join-room', { roomId: 'small', username: 'Third' })).error);
+test('password verifier, capacity, and case-insensitive usernames are enforced', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client(); const third = await f.client();
+  await f.create(host, 'Small', { maxUsers: 2 });
+  assert.ok((await f.join(guest, 'small', 'Guest', { verifier: RoomCrypto.createSalt() })).error);
+  assert.ok((await f.join(guest, 'small', 'Guest', { password })).error);
+  assert.ok((await f.join(guest, 'small', 'host')).error);
+  assert.deepEqual(await f.join(guest, 'small'), { ok: true });
+  assert.ok((await f.join(guest, 'small', 'Another')).error);
+  assert.ok((await f.join(third, 'small', 'Third')).error);
 });
-test('typing only broadcasts state changes and messages stay inside their room', async t => {
-  const { client } = await fixture(t);
-  const host = await client(); const guest = await client(); const outside = await client();
-  await create(host);
-  await request(guest, 'join-room', { roomId: 'study room', username: 'Guest' });
-  const typing = []; const messages = []; const outsideMessages = [];
-  guest.on('typing-users', users => typing.push(users));
-  guest.on('room-message', message => messages.push(message));
-  outside.on('room-message', message => outsideMessages.push(message));
+test('wire data contains ciphertext only, members can decrypt, and outsiders receive nothing', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client(); const outside = await f.client(); const otherRoom = await f.client();
+  await f.create(host); await f.join(guest); await f.create(otherRoom, 'Unrelated room');
+  const outsideMessages = []; outside.on('room-message', m => outsideMessages.push(m)); otherRoom.on('room-message', m => outsideMessages.push(m));
+  const typing = []; guest.on('typing-users', users => typing.push(users));
   for (let i = 0; i < 100; i++) host.emit('typing', true);
-  await request(host, 'chat-message', '<img src=x onerror=alert(1)>');
-  // A round trip to the receiving socket ensures its queued events were processed.
-  await request(guest, 'chat-message', 'Acknowledged');
-  assert.deepEqual(typing, [['Host'], []]);
-  assert.equal(messages[0].text, '<img src=x onerror=alert(1)>');
-  assert.equal(outsideMessages.length, 0);
+  const received = once(guest, 'room-message'); const text = '<img src=x onerror=alert(1)> private content';
+  assert.deepEqual(await f.send(host, text), { ok: true });
+  const [message] = await received;
+  assert.equal(message.text, undefined); assert.equal(message.v, 1);
+  assert.equal(await RoomCrypto.decrypt(f.secrets.get('study room').key, message, 'study room'), text);
+  await f.send(guest, 'Barrier');
+  assert.deepEqual(typing, [['Host'], []]); assert.equal(outsideMessages.length, 0);
+  assert.equal(JSON.stringify(f.wire).includes(text), false); assert.equal(JSON.stringify(f.wire).includes(password), false);
+  assert.ok((await request(outside, 'chat-message', { ...await f.envelope(host), roomId: 'study room' })).error);
 });
-test('host departure resets member state and removes the room immediately', async t => {
-  const { client } = await fixture(t);
-  const host = await client(); const guest = await client(); const lobby = await client();
-  await create(host);
-  await request(guest, 'join-room', { roomId: 'study room', username: 'Guest' });
-  const deleted = once(guest, 'room-deleted'); const removed = once(lobby, 'room-removed');
-  host.disconnect();
-  assert.equal((await deleted)[0], 'study room');
-  assert.equal((await removed)[0], 'study room');
-  assert.ok((await request(guest, 'chat-message', 'stale message')).error);
-  const list = once(guest, 'rooms-list'); guest.emit('list-rooms');
-  assert.deepEqual((await list)[0], []);
+test('late joiners receive no message history', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client();
+  await f.create(host); await f.send(host, 'This must not be replayed');
+  const messages = []; guest.on('room-message', m => messages.push(m));
+  await f.join(guest); await f.send(guest, 'Barrier');
+  assert.equal(messages.filter(m => m.type === 'user').length, 1);
+  assert.equal(await RoomCrypto.decrypt(f.secrets.get('study room').key, messages.find(m => m.type === 'user'), 'study room'), 'Barrier');
 });
-test('switching rooms removes old membership and does not receive lobby updates in chat', async t => {
-  const { client } = await fixture(t);
-  const first = await client(); const second = await client(); const guest = await client();
-  await create(first, 'First'); await create(second, 'Second', { owner: 'Second host' });
-  await request(guest, 'join-room', { roomId: 'first', username: 'Guest' });
-  let lobbyUpdates = 0; guest.on('room-changed', () => lobbyUpdates++);
-  await request(guest, 'join-room', { roomId: 'second', username: 'Guest' });
-  const list = once(first, 'rooms-list');
-  await first.timeout(2000).emitWithAck('leave-room');
-  assert.deepEqual((await list)[0].map(room => room.id), ['second']);
-  assert.equal(lobbyUpdates, 0);
+test('host departure revokes active membership and removes the room', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client(); const lobby = await f.client();
+  await f.create(host); await f.join(guest);
+  const deleted = once(guest, 'room-deleted'); const removed = once(lobby, 'room-removed'); host.disconnect();
+  assert.equal((await deleted)[0], 'study room'); assert.equal((await removed)[0], 'study room');
+  assert.ok((await f.send(guest, 'Stale message')).error);
+  const list = once(guest, 'rooms-list'); guest.emit('list-rooms'); assert.deepEqual((await list)[0], []);
 });
-test('a populated lobby update replaces 100 full room objects with one summary', () => {
-  const oldRooms = Array.from({ length: 100 }, (_, i) => ({ id: 'room-' + i, name: 'Room ' + i, owner: 'Host ' + i, password: 'secret', isPrivate: true, maxUsers: 100, users: Array.from({ length: 10 }, (_, j) => ({ id: 'socket-' + i + '-' + j, username: 'Person ' + j })), typingUsers: [] }));
-  const room = oldRooms[0];
-  const summary = { id: room.id, name: room.name, owner: room.owner, isPrivate: room.isPrivate, maxUsers: room.maxUsers, userCount: room.users.length };
-  const before = Buffer.byteLength(JSON.stringify(oldRooms)); const after = Buffer.byteLength(JSON.stringify(summary));
-  assert.ok(before / after > 100);
-  console.log('100-room fixture: old update ' + before + ' bytes; new update ' + after + ' bytes (' + (before / after).toFixed(1) + 'x smaller JSON payload).');
+test('switching rooms removes old membership; chat members get no lobby updates', async t => {
+  const f = await fixture(t); const first = await f.client(); const second = await f.client(); const guest = await f.client();
+  await f.create(first, 'First'); await f.create(second, 'Second', { owner: 'Second host' });
+  await f.join(guest, 'first'); let updates = 0; guest.on('room-changed', () => updates++);
+  await f.join(guest, 'second'); const list = once(first, 'rooms-list'); await first.timeout(3000).emitWithAck('leave-room');
+  assert.deepEqual((await list)[0].map(room => room.id), ['second']); assert.equal(updates, 0);
 });
-
-test('message IDs acknowledge retries without delivering duplicate messages', async t => {
-  const { client } = await fixture(t);
-  const host = await client(); const guest = await client();
-  await create(host);
-  await request(guest, 'join-room', { roomId: 'study room', username: 'Guest' });
-  const messages = []; guest.on('room-message', message => messages.push(message));
-  const value = { text: 'Send once', clientId: 'unique-message-id' };
-  assert.deepEqual(await request(host, 'chat-message', value), { ok: true });
-  assert.deepEqual(await request(host, 'chat-message', value), { ok: true });
-  await request(guest, 'chat-message', 'Barrier');
-  assert.equal(messages.filter(message => message.clientId === value.clientId).length, 1);
-  assert.equal(messages[0].senderId, host.id);
+test('retrying encrypted messages does not deliver duplicates', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client(); await f.create(host); await f.join(guest);
+  const messages = []; guest.on('room-message', m => messages.push(m)); const envelope = await f.envelope(host, 'Send once');
+  assert.deepEqual(await request(host, 'chat-message', envelope), { ok: true });
+  assert.deepEqual(await request(host, 'chat-message', envelope), { ok: true }); await f.send(guest, 'Barrier');
+  assert.equal(messages.filter(m => m.clientId === envelope.clientId).length, 1);
 });
-
-test('a quick conversation is accepted without the previous 20-message restriction', async t => {
-  const { client } = await fixture(t);
-  const host = await client(); await create(host);
-  for (let i = 0; i < 30; i++) assert.deepEqual(await request(host, 'chat-message', 'Short message ' + i), { ok: true });
+test('quick encrypted conversations remain accepted', async t => {
+  const f = await fixture(t); const host = await f.client(); await f.create(host);
+  for (let i = 0; i < 30; i++) assert.deepEqual(await f.send(host, 'Short message ' + i), { ok: true });
+});
+test('HTML cannot be cached as a restorable session', async t => {
+  const f = await fixture(t); const response = await fetch(f.baseURL);
+  assert.equal(response.headers.get('cache-control'), 'no-store'); assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+});
+test('Web Crypto authenticates message data and uses non-exportable room keys', async () => {
+  const salt = RoomCrypto.createSalt(); const a = await RoomCrypto.derive(password, salt); const b = await RoomCrypto.derive(password, salt);
+  const wrong = await RoomCrypto.derive('a different strong password', salt);
+  assert.equal(a.verifier, b.verifier); assert.equal(a.key.extractable, false);
+  const payload = await RoomCrypto.encrypt(a.key, 'Private message', 'room', 'sender', 'id');
+  const message = { ...payload, senderId: 'sender' };
+  assert.equal(await RoomCrypto.decrypt(b.key, message, 'room'), 'Private message');
+  await assert.rejects(() => RoomCrypto.decrypt(wrong.key, message, 'room'));
+  await assert.rejects(() => RoomCrypto.decrypt(b.key, message, 'other room'));
+  await assert.rejects(() => RoomCrypto.decrypt(b.key, { ...message, senderId: 'impostor' }, 'room'));
+  await assert.rejects(() => RoomCrypto.decrypt(b.key, { ...message, clientId: 'changed' }, 'room'));
+  const bytes = Buffer.from(message.ciphertext, 'base64'); bytes[0] ^= 1;
+  await assert.rejects(() => RoomCrypto.decrypt(b.key, { ...message, ciphertext: bytes.toString('base64') }, 'room'));
+  await assert.rejects(() => RoomCrypto.derive('short', salt));
 });

@@ -1,6 +1,6 @@
 # Open Chat - Real-Time Room-Based Chat Application
 
-A real-time chat application with room-based architecture, built with **Node.js**, **Express**, and **Socket.IO**. It supports public and private rooms, typing indicators, and consistent light and dark themes on mobile, tablet, and desktop.
+A temporary group chat built with **Node.js**, **Express**, and **Socket.IO**. Find a room by name and enter its shared password to join. Messages are encrypted in members' browsers, with consistent light and dark themes on mobile, tablet, and desktop.
 
 ---
 
@@ -30,10 +30,12 @@ A real-time chat application with room-based architecture, built with **Node.js*
 - Rooms are temporary and exist only while users are active (no database required)
 - Rooms are automatically deleted when the last user leaves or when the room creator exits
 
-### Public & Private Rooms
-- **Public Rooms**: Open for anyone to join
-- **Private Rooms**: Password-protected for exclusive access
-- Server-side password validation ensures security
+### Searchable, Password-Protected Rooms
+- Every room requires a shared password of 12–128 characters
+- Room names and hosts are discoverable; message content is encrypted
+- Passwords and message-encryption keys stay in members' browsers
+- The server validates a separate join verifier and relays ciphertext only
+- No database, saved chat history, or history replay to new members
 
 ### Room Management
 - Room creator becomes the owner with special privileges
@@ -46,7 +48,7 @@ A real-time chat application with room-based architecture, built with **Node.js*
 - Unique usernames required within each room
 - Real-time typing indicators ("User is typing...")
 - Live user count updates
-- Room status indicators (Public/Private)
+- Password-required room indicators
 - Available slots visualization
 - Instant join/leave notifications
 
@@ -172,9 +174,9 @@ The UI and Socket.IO are served by the same server. For a UI hosted on another o
 
 Run `npm test` for server integration checks, and `npm run test:ui` for the browser suite (Microsoft Edge must be installed, or change the browser channel in `playwright.config.js`). The browser suite covers both themes at 320, 390, and 1440 pixels, private rooms, messages, reconnecting, and bounded message rendering.
 
-Room membership changes send one room summary to lobby subscribers instead of broadcasting all rooms and user lists to every connection. Passwords stay on the server. Typing events are sent only when typing state changes. Room cards are reused. Your messages render immediately and clear the composer without waiting for a network round trip; acknowledgements update delivery status in the background. Failed messages retain a retry action, and message IDs prevent duplicate delivery on retries. Incoming messages are batched per animation frame; the screen retains at most 300 messages. Static CSS and JavaScript support conditional caching for an hour; HTML revalidates.
+Room membership changes send one room summary to lobby subscribers instead of broadcasting all rooms and user lists to every connection. Passwords and encryption keys stay in browsers; the server keeps only temporary room metadata and a join verifier. Typing events are sent only when typing state changes. Room cards are reused. Your messages render immediately and clear the composer without waiting for a network round trip; encryption and delivery confirmation happen in the background. Failed messages retain a retry action, and message IDs prevent duplicate delivery on retries. Incoming messages are decrypted in order and batched per animation frame; the screen retains at most 300 messages. Static CSS and JavaScript support conditional caching for an hour; HTML uses no-store.
 
-The integration suite includes a controlled fixture of 100 rooms with 10 members each: the old full-list JSON payload is 55,971 bytes and the summary is 95 bytes. This measures the room-update payload only, not overall page speed. Hosting cold starts, network latency, and deployment capacity require separate measurement.
+Password derivation uses PBKDF2-SHA256 with 600,000 iterations once when creating/joining a room; HKDF separates the message key from the join verifier. Messages use AES-256-GCM through Web Crypto. Join time includes this intentional password-guessing cost; sending remains responsive. HTTPS or localhost and a current browser are required. Hosting cold starts, network latency, and deployment capacity require separate measurement.
 
 ---
 
@@ -240,13 +242,15 @@ This project demonstrates proficiency in:
 
 ## Security Considerations
 
-- Server-side room password validation
+- Browser-side encryption and server-side join-verifier validation
 - Basic input validation to prevent malformed data
 - Controlled room limits to avoid server overload
 - No persistent storage (reduces attack surface)
 - Socket.IO CORS restricted to origins listed in `ALLOWED_ORIGINS`
 
-> Note: This project focuses on real-time systems learning, not production-grade security.
+Messages, drafts, queues, and room-key references are cleared on leaving, disconnect, host closure, and page exit. Only the theme preference is saved in browser storage. Room metadata is removed when the host leaves or the server restarts.
+
+Room members can still copy, screenshot, or record what they read. Weak passwords can be guessed; this shared-password design has no forward secrecy or individual identity verification. A malicious deployment can change the browser code. Read [SECURITY.md](SECURITY.md) for the protocol, retention details, and threat-model limits. This is not an independently audited Signal/WhatsApp protocol implementation.
 
 ---
 

@@ -1,11 +1,15 @@
 ﻿const { test, expect } = require('@playwright/test');
 const { io } = require('socket.io-client');
+const RoomCrypto = require('../uiLayer/room-crypto');
+const { randomUUID } = require('node:crypto');
+const testPassword = 'correct horse room test';
 async function probeSocket(page) {
   await page.route('**/socket.io/socket.io.js', async route => {
     const response = await route.fetch();
     await route.fulfill({ response, body: await response.text() + `;const realIO = io;
       window.io = (...args) => {
         const socket = realIO(...args); window.__chatSocket = socket;
+        window.__wirePackets = [];
         const originalOn = socket.on;
         socket.on = function(event, handler) {
           return originalOn.call(this, event, event === 'room-message' ? message => {
@@ -15,6 +19,7 @@ async function probeSocket(page) {
         };
         const originalEmit = socket.emit;
         socket.emit = function(event, ...values) {
+          window.__wirePackets.push({ event, value: values[0] });
           if (event === 'chat-message') {
             if (window.__rejectNext) { values[0] = { ...values[0], text: '' }; window.__rejectNext = false; }
             if (window.__delayDelivery) {
@@ -32,18 +37,18 @@ async function ready(page) {
   await page.goto('/');
   await expect(page.getByRole('button', { name: 'Create room', exact: true })).toBeEnabled();
 }
-async function create(page, name, password) {
+async function create(page, name, password = testPassword) {
   await page.getByRole('button', { name: 'Create room', exact: true }).click();
   await page.locator('#createForm').getByLabel('Your name', { exact: true }).fill('Host');
   await page.getByLabel('Room name', { exact: true }).fill(name);
-  if (password) { await page.getByLabel('Require a password').check(); await page.locator('#createForm').getByLabel('Room password', { exact: true }).fill(password); }
+  await page.locator('#createForm').getByLabel('Room password', { exact: true }).fill(password);
   await page.locator('#confirmCreateRoom').click();
   await expect(page.locator('#chat-view')).toBeVisible();
 }
-async function join(page, name, username, password) {
+async function join(page, name, username, password = testPassword) {
   await page.getByRole('button', { name: 'Join room: ' + name, exact: true }).click();
   await page.locator('#joinForm').getByLabel('Your name', { exact: true }).fill(username);
-  if (password) await page.locator('#joinForm').getByLabel('Room password', { exact: true }).fill(password);
+  await page.locator('#joinForm').getByLabel('Room password', { exact: true }).fill(password);
   await page.locator('#confirmJoinRoom').click();
 }
 for (const theme of ['light', 'dark']) {
@@ -80,10 +85,10 @@ test('two people: private-room errors, safe messages, typing, clear, and host de
   const host = await hostContext.newPage(); const guest = await guestContext.newPage();
   try {
     await ready(host); await ready(guest);
-    await create(host, 'Private team', 'correct');
-    await join(guest, 'Private team', 'Guest', 'wrong');
+    await create(host, 'Private team');
+    await join(guest, 'Private team', 'Guest', 'wrong password for test');
     await expect(guest.locator('#joinForm .form-error')).toHaveText('That password is incorrect.');
-    await guest.locator('#joinForm').getByLabel('Room password', { exact: true }).fill('correct');
+    await guest.locator('#joinForm').getByLabel('Room password', { exact: true }).fill(testPassword);
     await guest.locator('#confirmJoinRoom').click();
     await expect(guest.locator('#chat-view')).toBeVisible();
     await host.getByLabel('Message', { exact: true }).fill('<img src=x onerror=alert(1)>');
@@ -101,6 +106,7 @@ test('two people: private-room errors, safe messages, typing, clear, and host de
     await expect(guest.locator('#lobby-view')).toBeVisible();
     await expect(guest.locator('#notice')).toHaveText('The host left and closed this room.');
     await expect(guest.locator('.room-card')).toHaveCount(0);
+    await expect(guest.locator('#chat-box')).toBeEmpty();
   } finally { await hostContext.close(); await guestContext.close(); }
 });
 test('search preserves cards and long sessions keep only 300 rendered messages', async ({ page }) => {
@@ -112,7 +118,9 @@ test('search preserves cards and long sessions keep only 300 rendered messages',
   const host = io('http://127.0.0.1:4175', { transports: ['websocket'] });
   try {
     await new Promise(resolve => host.on('connect', resolve));
-    await host.timeout(2000).emitWithAck('create-room', { roomName: 'Performance room', owner: 'Host', maxUsers: 10, isPrivate: false });
+    const salt = RoomCrypto.createSalt(); const credentials = await RoomCrypto.derive(testPassword, salt);
+    await host.timeout(3000).emitWithAck('create-room', { roomName: 'Performance room', owner: 'Host', maxUsers: 10, version: 1, salt, verifier: credentials.verifier });
+    const encrypted = async text => ({ ...await RoomCrypto.encrypt(credentials.key, text, 'performance room', host.id, randomUUID()), senderId: host.id, username: 'Host', type: 'user', timestamp: Date.now() });
     await expect(page.locator('.room-card')).toHaveCount(1);
     await page.evaluate(() => { window.savedCard = document.querySelector('.room-card'); });
     await page.getByRole('searchbox').fill('unmatched');
@@ -123,20 +131,21 @@ test('search preserves cards and long sessions keep only 300 rendered messages',
     await expect(page.locator('#chat-view')).toBeVisible();
     // Exercise repeated renders without violating the server's message rate limit.
     for (let i = 0; i < 20; i++) {
-      await host.timeout(2000).emitWithAck('chat-message', 'Message ' + i + ' ' + 'a'.repeat(100));
+      await host.timeout(3000).emitWithAck('chat-message', await encrypted('Message ' + i + ' ' + 'a'.repeat(100)));
     }
     await expect(page.locator('.message')).toHaveCount(20);
     // Feed a sustained-session fixture into the real renderer, without waiting for rate-limit windows.
-    await page.evaluate(async () => {
+    const history = [];
+    for (let i = 0; i < 350; i++) history.push(await encrypted('History ' + i));
+    await page.evaluate(messages => {
       const handler = window.__chatSocket.listeners('room-message')[0];
-      for (let i = 0; i < 350; i++) handler({ type: 'user', username: 'Host', text: 'History ' + i, timestamp: Date.now() });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    });
+      for (const message of messages) handler(message);
+    }, history);
     await expect(page.locator('.message')).toHaveCount(300);
     await expect(page.locator('.message').last()).toContainText('History 349');
     await page.locator('.chat-scroll').evaluate(element => { element.scrollTop = 0; });
     const before = await page.locator('.chat-scroll').evaluate(element => element.scrollTop);
-    await page.evaluate(() => window.__chatSocket.listeners('room-message')[0]({ type: 'user', username: 'Host', text: 'New while reading', timestamp: Date.now() }));
+    await page.evaluate(message => window.__chatSocket.listeners('room-message')[0](message), await encrypted('New while reading'));
     await expect(page.locator('#newMessages')).toBeVisible();
     expect(await page.locator('.chat-scroll').evaluate(element => element.scrollTop)).toBeLessThanOrEqual(before);
     await page.locator('#newMessages').click();
@@ -186,4 +195,48 @@ test('rejected optimistic message stays visible with a working retry', async ({ 
   await expect(page.locator('.message-failed')).toHaveCount(0);
   await expect(page.locator('.message.my')).toHaveCount(1);
   await expect(page.locator('.message-delivery')).toBeEmpty();
+});
+
+test('password-search flow keeps passwords and plaintext off the wire and has no saved history', async ({ page, browser }) => {
+  await probeSocket(page);
+  await ready(page); await create(page, 'Encrypted group');
+  const privateText = 'Content that must stay inside the room';
+  await page.getByLabel('Message', { exact: true }).fill(privateText); await page.locator('#send-btn').click();
+  await expect(page.locator('.message-delivery')).toBeEmpty();
+  const wire = await page.evaluate(() => JSON.stringify(window.__wirePackets));
+  expect(wire).not.toContain(testPassword); expect(wire).not.toContain(privateText);
+  const packet = await page.evaluate(() => window.__wirePackets.find(packet => packet.event === 'chat-message').value);
+  expect(packet.v).toBe(1); expect(packet.ciphertext).toBeTruthy(); expect(packet.text).toBeUndefined();
+  await expect(page.locator('#roomPassword')).toHaveValue('');
+  const storage = await page.evaluate(() => ({ local: Object.keys(localStorage), session: Object.keys(sessionStorage) }));
+  expect(storage).toEqual({ local: ['theme'], session: [] });
+  const guestContext = await browser.newContext(); const guest = await guestContext.newPage();
+  try {
+    await ready(guest); await guest.getByRole('searchbox').fill('Encrypted group');
+    await join(guest, 'Encrypted group', 'Guest', 'incorrect room password');
+    await expect(guest.locator('#joinForm .form-error')).toHaveText('That password is incorrect.');
+    await expect(guest.locator('#chat-box')).toBeEmpty();
+    await guest.locator('#joinPassword').fill(testPassword); await guest.locator('#confirmJoinRoom').click();
+    await expect(guest.locator('#chat-view')).toBeVisible();
+    await expect(guest.locator('.message')).toHaveCount(0);
+    await page.getByLabel('Message', { exact: true }).fill('Only the live conversation'); await page.locator('#send-btn').click();
+    await expect(guest.locator('.message')).toHaveCount(1);
+    await expect(guest.locator('.message')).toContainText('Only the live conversation');
+    await expect(guest.locator('#joinPassword')).toHaveValue('');
+  } finally { await guestContext.close(); }
+});
+
+test('disconnect clears messages and drafts immediately; rejoining requires the password again', async ({ page, context }) => {
+  await ready(page); await create(page, 'Temporary session');
+  await page.getByLabel('Message', { exact: true }).fill('Message to forget'); await page.locator('#send-btn').click();
+  await expect(page.locator('.message')).toHaveCount(1);
+  await page.getByLabel('Message', { exact: true }).fill('Draft to forget');
+  await context.setOffline(true);
+  await expect(page.locator('#lobby-view')).toBeVisible();
+  await expect(page.locator('#chat-box')).toBeEmpty();
+  await expect(page.locator('#message-input')).toHaveValue('');
+  await expect(page.locator('#roomPassword')).toHaveValue('');
+  await context.setOffline(false);
+  await expect(page.locator('#createRoomBtn')).toBeEnabled();
+  await expect(page.locator('#chat-view')).not.toBeVisible();
 });
