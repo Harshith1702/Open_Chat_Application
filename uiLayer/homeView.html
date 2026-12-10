@@ -14,9 +14,10 @@
       document.documentElement.dataset.theme = ['light', 'dark'].includes(theme) ? theme : (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
     })();
   </script>
-  <link rel="stylesheet" href="/design.css?v=3">
+  <link rel="stylesheet" href="/design.css?v=4">
   <script src="/socket.io/socket.io.js" defer></script>
-  <script src="/realtime.js?v=3" defer></script>
+  <script src="/room-crypto.js?v=1" defer></script>
+  <script src="/realtime.js?v=4" defer></script>
 </head>
 <body>
   <svg class="svg-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -52,7 +53,7 @@
       <div class="section-heading"><h2>Available rooms</h2><span id="roomCount" class="muted" aria-live="polite">Connecting…</span></div>
       <div class="rooms-grid" id="roomsList"></div>
       <div id="roomsEmpty" class="empty-state"><svg aria-hidden="true"><use href="#i-chat"/></svg><h3 id="emptyTitle">Connecting to Open Chat</h3><p id="emptyText">Your rooms will appear here in a moment.</p><button id="emptyCreateBtn" class="btn-secondary" hidden>Create the first room</button></div>
-      <p class="lobby-note">Rooms are temporary. A room closes when its host leaves.</p>
+      <p class="lobby-note">Find a room, enter its password, and chat. Every room is encrypted and temporary.</p>
     </div>
   </main>
 
@@ -78,18 +79,17 @@
       <button id="send-btn" class="btn-primary icon-btn" aria-label="Send message" title="Send message" disabled><svg><use href="#i-send"/></svg></button>
     </form>
     </div>
-    <dialog id="infoPanel" aria-labelledby="infoTitle"><div class="dialog-heading"><h2 id="infoTitle">Room info</h2><button class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div><div id="roomInfo"></div><p class="form-note">Messages aren't saved. Only the latest 300 stay on this screen.</p></dialog>
+    <dialog id="infoPanel" aria-labelledby="infoTitle"><div class="dialog-heading"><h2 id="infoTitle">Room info</h2><button class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div><div id="roomInfo"></div><p class="form-note">No saved history. Messages and keys are cleared when your session ends. People in the room can still copy or capture messages. Keep the room password secret.</p></dialog>
   </section>
 
   <dialog id="createRoomModal" aria-labelledby="createTitle">
     <form id="createForm">
       <div class="dialog-heading"><h2 id="createTitle">Create a room</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
-      <p class="dialog-description">Choose a name, capacity, and who can join.</p>
+      <p class="dialog-description">People can find your room by name. They need its password to join and read messages.</p>
       <label for="createUsername">Your name</label><input id="createUsername" name="username" placeholder="Enter your name" minlength="2" maxlength="20" autocomplete="nickname" required>
       <label for="newRoomName">Room name</label><input id="newRoomName" name="room" placeholder="Give your room a name" minlength="2" maxlength="30" required>
       <label for="maxUsers">Room capacity <span class="muted">(2–100 people)</span></label><input type="number" id="maxUsers" value="10" min="2" max="100" required>
-      <label class="checkbox-row"><input type="checkbox" id="isPrivate">Require a password</label>
-      <div id="passwordGroup" hidden><label for="roomPassword">Room password</label><input type="password" id="roomPassword" maxlength="128" autocomplete="new-password"></div>
+      <div id="passwordGroup"><label for="roomPassword">Room password</label><input type="password" id="roomPassword" minlength="12" maxlength="128" autocomplete="off" spellcheck="false" required aria-describedby="passwordHelp"><p id="passwordHelp" class="form-note">Use a unique passphrase of at least 12 characters. Share it only with people you want in the room.</p></div>
       <p class="form-error" role="alert"></p>
       <p class="form-note">You're the host. Leaving will close this room for everyone.</p>
       <button id="confirmCreateRoom" class="btn-primary form-submit">Create room</button>
@@ -100,7 +100,7 @@
       <div class="dialog-heading"><h2 id="joinTitle">Join room</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
       <p id="joinDescription" class="dialog-description"></p>
       <label for="joinUsername">Your name</label><input id="joinUsername" minlength="2" maxlength="20" autocomplete="nickname" required>
-      <div id="joinPasswordGroup" hidden><label for="joinPassword">Room password</label><input type="password" id="joinPassword" maxlength="128" autocomplete="current-password"></div>
+      <div id="joinPasswordGroup"><label for="joinPassword">Room password</label><input type="password" id="joinPassword" minlength="12" maxlength="128" autocomplete="off" spellcheck="false" required></div>
       <p class="form-error" role="alert"></p><button id="confirmJoinRoom" class="btn-primary form-submit">Join room</button>
     </form>
   </dialog>

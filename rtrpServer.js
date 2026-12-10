@@ -1,27 +1,34 @@
 ﻿const express = require('express');
 const http = require('node:http');
 const path = require('node:path');
+const { timingSafeEqual } = require('node:crypto');
 const { Server } = require('socket.io');
 
 function createChatServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req, res, next) => { res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('X-Content-Type-Options', 'nosniff'); next(); });
   const server = http.createServer(app);
   const rooms = new Map();
   const origin = (process.env.ALLOWED_ORIGINS || 'http://localhost:4000').split(',').map(s => s.trim());
   const io = new Server(server, { maxHttpBufferSize: 16 * 1024, cors: { origin } });
   app.use(express.static(path.join(__dirname, 'uiLayer'), {
-    maxAge: '1h', setHeaders(res, file) { if (file.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache'); }
+    maxAge: '1h', setHeaders(res, file) { if (file.endsWith('.html')) res.setHeader('Cache-Control', 'no-store'); }
   }));
   app.get('/', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-store');
     res.sendFile(path.join(__dirname, 'uiLayer/homeView.html'));
   });
   const channel = id => 'room:' + id;
-  const summary = room => ({ id: room.id, name: room.name, owner: room.owner, isPrivate: room.isPrivate, maxUsers: room.maxUsers, userCount: room.users.length });
+  const summary = room => ({ id: room.id, name: room.name, owner: room.owner, isPrivate: true, maxUsers: room.maxUsers, userCount: room.users.length, encryption: { version: 1, salt: room.salt } });
   const details = room => ({ ...summary(room), users: room.users });
   const publish = room => io.to('lobby').emit('room-changed', summary(room));
   const clean = (value, min, max) => typeof value === 'string' && value.trim().length >= min && value.trim().length <= max ? value.trim() : null;
+  const validBytes = (value, min, max = min) => {
+    if (typeof value !== 'string' || value.length > 8100) return false;
+    const bytes = Buffer.from(value, 'base64');
+    return bytes.length >= min && bytes.length <= max && bytes.toString('base64') === value;
+  };
   function typing(socket, active) {
     const room = rooms.get(socket.data.roomId);
     if (!room || room.typing.has(socket.id) === active) return;
@@ -92,12 +99,11 @@ function createChatServer() {
       const maxUsers = data?.maxUsers;
       if (!name || !owner) return fail(ack, 'Use 2–20 characters for your name and 2–30 for the room.');
       if (!Number.isInteger(maxUsers) || maxUsers < 2 || maxUsers > 100) return fail(ack, 'Room capacity must be between 2 and 100.');
-      if (typeof data.isPrivate !== 'boolean') return fail(ack, 'Choose a valid room type.');
-      if (data.isPrivate && (typeof data.password !== 'string' || !data.password.trim() || data.password.length > 128)) return fail(ack, 'Enter a password of up to 128 characters.');
+      if (data.password !== undefined || data.isPrivate === false || data.version !== 1 || !validBytes(data.salt, 32) || !validBytes(data.verifier, 32)) return fail(ack, 'Refresh Open Chat to create a password-protected encrypted room.');
       if (rooms.size >= 101) return fail(ack, 'All 101 room slots are in use. Try again later.');
       const id = name.toLowerCase();
       if (rooms.has(id)) return fail(ack, 'That room name is already taken.');
-      const room = { id, name, owner, ownerId: socket.id, maxUsers, isPrivate: data.isPrivate, password: data.isPrivate ? data.password : '', users: [], typing: new Map() };
+      const room = { id, name, owner, ownerId: socket.id, maxUsers, salt: data.salt, verifier: data.verifier, users: [], typing: new Map() };
       rooms.set(id, room);
       join(socket, room, owner);
       if (typeof ack === 'function') ack({ ok: true });
@@ -111,16 +117,16 @@ function createChatServer() {
       if (!username) return fail(ack, 'Your name must be between 2 and 20 characters.');
       if (room.users.some(user => user.username.toLowerCase() === username.toLowerCase())) return fail(ack, 'That name is already in this room.');
       if (room.users.length >= room.maxUsers) return fail(ack, 'This room is full.');
-      if (room.isPrivate && room.password !== data.password) return fail(ack, 'That password is incorrect.');
+      if (data.password !== undefined || !validBytes(data.verifier, 32) || !timingSafeEqual(Buffer.from(room.verifier, 'base64'), Buffer.from(data.verifier, 'base64'))) return fail(ack, 'That password is incorrect.');
       join(socket, room, username);
       if (typeof ack === 'function') ack({ ok: true });
     });
     socket.on('leave-room', ack => { leave(socket); lobby(); if (typeof ack === 'function') ack({ ok: true }); });
     socket.on('chat-message', (value, ack) => {
-      const text = clean(typeof value === 'string' ? value : value?.text, 1, 2000);
-      const clientId = typeof value === 'object' && value !== null ? value.clientId : undefined;
-      if (!socket.data.roomId || !text) return fail(ack, 'Enter a message of up to 2,000 characters.');
-      if (typeof value !== 'string' && (typeof clientId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(clientId))) return fail(ack, 'Invalid message identifier.');
+      if (!socket.data.roomId) return fail(ack, 'Join a room before sending messages.');
+      if (value?.v !== 1 || value.text !== undefined || !validBytes(value.iv, 12) || !validBytes(value.ciphertext, 17, 6016)) return fail(ack, 'Only encrypted messages are accepted. Refresh and try again.');
+      const clientId = value.clientId;
+      if (typeof clientId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(clientId)) return fail(ack, 'Invalid message identifier.');
       if (clientId && socket.data.sentIds.get(clientId) === socket.data.roomId) {
         if (typeof ack === 'function') ack({ ok: true });
         return;
@@ -130,7 +136,7 @@ function createChatServer() {
         socket.data.sentIds.set(clientId, socket.data.roomId);
         if (socket.data.sentIds.size > 300) socket.data.sentIds.delete(socket.data.sentIds.keys().next().value);
       }
-      io.to(channel(socket.data.roomId)).emit('room-message', { type: 'user', username: socket.data.username, senderId: socket.id, clientId, text, timestamp: Date.now() });
+      io.to(channel(socket.data.roomId)).emit('room-message', { type: 'user', username: socket.data.username, senderId: socket.id, clientId, v: 1, iv: value.iv, ciphertext: value.ciphertext, timestamp: Date.now() });
       typing(socket, false);
       if (typeof ack === 'function') ack({ ok: true });
     });

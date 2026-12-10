@@ -22,6 +22,11 @@
   let messageQueue = [];
   let joinedSinceConnect = false;
   const outgoing = new Map();
+  let roomKey = null;
+  let pendingKey = null;
+  let sessionVersion = 0;
+  let incomingChain = Promise.resolve();
+  let accessAttempt = 0;
   let confirmCallback = null;
 
   function notify(text) {
@@ -127,28 +132,24 @@
     if (!card || card.disabled) return;
     selectedRoom = rooms.get(card.dataset.roomId);
     if (!selectedRoom) return;
+    accessAttempt++;
     $('joinForm').reset();
     $('joinUsername').value = username;
     $('joinDescription').textContent = selectedRoom.name;
-    $('joinPasswordGroup').hidden = !selectedRoom.isPrivate;
-    $('joinPassword').required = selectedRoom.isPrivate;
+    $('joinPasswordGroup').hidden = false;
+    $('joinPassword').required = true;
     joinDialog.showModal();
     $('joinUsername').focus();
   });
   function openCreate() {
+    accessAttempt++;
     $('createForm').reset();
     $('createUsername').value = username;
-    $('passwordGroup').hidden = true;
-    $('roomPassword').required = false;
     createDialog.showModal();
     $('createUsername').focus();
   }
   $('createRoomBtn').addEventListener('click', openCreate);
   $('emptyCreateBtn').addEventListener('click', openCreate);
-  $('isPrivate').addEventListener('change', () => {
-    $('passwordGroup').hidden = !$('isPrivate').checked;
-    $('roomPassword').required = $('isPrivate').checked;
-  });
   async function submitRoom(event, action) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -156,20 +157,38 @@
     if (button.disabled) return;
     const label = button.textContent;
     button.disabled = true;
-    button.textContent = 'Connecting…';
+    button.textContent = 'Unlocking…';
     form.querySelector('.form-error').textContent = '';
     try { await action(); }
-    catch (error) { form.querySelector('.form-error').textContent = error.message; }
+    catch (error) { if (!currentRoom) pendingKey = null; form.querySelector('.form-error').textContent = error.message; }
     finally { button.disabled = false; button.textContent = label; }
   }
   $('createForm').addEventListener('submit', event => submitRoom(event, async () => {
+    const attempt = accessAttempt;
     username = $('createUsername').value.trim();
-    await request('create-room', { roomName: $('newRoomName').value.trim(), owner: username, maxUsers: Number($('maxUsers').value), isPrivate: $('isPrivate').checked, password: $('roomPassword').value });
+    const salt = RoomCrypto.createSalt();
+    const credentials = await RoomCrypto.derive($('roomPassword').value, salt);
+    if (!createDialog.open || attempt !== accessAttempt) return;
+    $('roomPassword').value = '';
+    pendingKey = credentials.key;
+    await request('create-room', { roomName: $('newRoomName').value.trim(), owner: username, maxUsers: Number($('maxUsers').value), version: 1, salt, verifier: credentials.verifier });
   }));
   $('joinForm').addEventListener('submit', event => submitRoom(event, async () => {
+    const attempt = accessAttempt;
+    const target = selectedRoom;
     username = $('joinUsername').value.trim();
-    await request('join-room', { roomId: selectedRoom?.id, username, password: $('joinPassword').value });
+    if (target?.encryption?.version !== 1) throw new Error('This room uses an outdated version. Ask the host to create a new room.');
+    const credentials = await RoomCrypto.derive($('joinPassword').value, target.encryption.salt);
+    if (!joinDialog.open || attempt !== accessAttempt) return;
+    $('joinPassword').value = '';
+    pendingKey = credentials.key;
+    await request('join-room', { roomId: target.id, username, verifier: credentials.verifier });
   }));
+  for (const dialog of [createDialog, joinDialog]) dialog.addEventListener('close', () => {
+    $('roomPassword').value = '';
+    $('joinPassword').value = '';
+    if (!currentRoom) { accessAttempt++; pendingKey = null; }
+  });
   function stopTyping() {
     clearTimeout(typingTimer);
     if (typing && socket.connected) socket.emit('typing', false);
@@ -188,6 +207,7 @@
     const entry = outgoing.get(clientId);
     if (!entry || entry.state === 'sent') return;
     entry.state = state;
+    if (state === 'sent') entry.message.text = '';
     const status = entry.element?.querySelector('.message-delivery');
     if (!status) return;
     status.replaceChildren();
@@ -208,7 +228,11 @@
     entry.inFlight = true;
     setDelivery(message.clientId, 'pending');
     try {
-      await request('chat-message', { text: message.text, clientId: message.clientId });
+      if (!roomKey || message.roomId !== currentRoom?.id || message.sessionVersion !== sessionVersion) throw new Error('This room session has ended.');
+      const key = roomKey;
+      if (!entry.envelope) entry.envelope = await RoomCrypto.encrypt(key, message.text, message.roomId, message.senderId, message.clientId);
+      if (key !== roomKey || message.sessionVersion !== sessionVersion) return;
+      await request('chat-message', entry.envelope);
       setDelivery(message.clientId, 'sent');
     } catch (error) {
       setDelivery(message.clientId, 'failed', error.message);
@@ -217,10 +241,10 @@
   $('messageForm').addEventListener('submit', event => {
     event.preventDefault();
     const text = input.value.trim();
-    if (!text || !currentRoom) return;
+    if (!text || !currentRoom || !roomKey) return;
     if (!socket.connected) { notify('Connection lost. Please wait for reconnection.'); return; }
     const clientId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-    const message = { type: 'user', username, text, clientId, senderId: socket.id, timestamp: Date.now() };
+    const message = { type: 'user', username, text, clientId, senderId: socket.id, timestamp: Date.now(), roomId: currentRoom.id, sessionVersion };
     outgoing.set(message.clientId, { message, state: 'pending', inFlight: false });
     input.value = '';
     $('send-btn').disabled = true;
@@ -240,6 +264,7 @@
     cancelAnimationFrame(pendingFrame);
     pendingFrame = 0;
     messageQueue = [];
+    for (const entry of outgoing.values()) { entry.message.text = ''; entry.envelope = null; }
     outgoing.clear();
     chat.replaceChildren();
     $('newMessages').hidden = true;
@@ -247,6 +272,14 @@
   }
   function showLobby() {
     stopTyping();
+    sessionVersion++;
+    accessAttempt++;
+    roomKey = null;
+    pendingKey = null;
+    incomingChain = Promise.resolve();
+    input.value = '';
+    $('roomPassword').value = '';
+    $('joinPassword').value = '';
     currentRoom = null;
     resetMessages();
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
@@ -283,9 +316,9 @@
   function updateRoom(room) {
     currentRoom = room;
     $('roomTitle').textContent = room.name;
-    $('roomSubtitle').textContent = room.userCount + ' / ' + room.maxUsers + ' people · ' + (room.isPrivate ? 'Private room' : 'Public room');
+    $('roomSubtitle').textContent = room.userCount + ' / ' + room.maxUsers + ' people · Encrypted room';
     const content = document.createDocumentFragment();
-    for (const [label, value] of [['Host', room.owner], ['Access', room.isPrivate ? 'Password required' : 'Open to anyone'], ['Capacity', room.userCount + ' / ' + room.maxUsers]]) {
+    for (const [label, value] of [['Host', room.owner], ['Access', 'Password required'], ['Messages', 'Encrypted in your browser'], ['Capacity', room.userCount + ' / ' + room.maxUsers]]) {
       const row = make('p'); row.append(make('span', 'muted', label), make('span', '', value)); content.append(row);
     }
     content.append(make('h3', '', 'People in this room'));
@@ -341,15 +374,26 @@
       $('newMessages').hidden = false;
     }
   }
+  function queueIncoming(msg) {
+    messageQueue.push(msg);
+    if (messageQueue.length > 300) messageQueue.shift();
+    if (!pendingFrame) pendingFrame = requestAnimationFrame(flushMessages);
+  }
   socket.on('room-message', msg => {
     if (!currentRoom) return;
+    if (msg.type === 'system') { queueIncoming(msg); return; }
     if (msg.senderId === socket.id && outgoing.has(msg.clientId)) {
       setDelivery(msg.clientId, 'sent');
       return;
     }
-    messageQueue.push(msg);
-    if (messageQueue.length > 300) messageQueue.shift();
-    if (!pendingFrame) pendingFrame = requestAnimationFrame(flushMessages);
+    const version = sessionVersion;
+    const key = roomKey;
+    const id = currentRoom.id;
+    incomingChain = incomingChain.then(async () => {
+      if (version !== sessionVersion || !key) return;
+      const text = await RoomCrypto.decrypt(key, msg, id);
+      if (version === sessionVersion && key === roomKey) queueIncoming({ ...msg, text });
+    }).catch(() => { if (version === sessionVersion) notify('A message could not be verified and was not shown.'); });
   });
   socket.on('rooms-list', list => {
     const incoming = new Set(list.map(room => room.id));
@@ -360,6 +404,16 @@
   socket.on('room-changed', room => { rooms.set(room.id, room); upsertCard(room); filterRooms(); });
   socket.on('room-removed', id => { cards.get(id)?.remove(); cards.delete(id); rooms.delete(id); filterRooms(); });
   socket.on('joined-room', room => {
+    if (!pendingKey) {
+      socket.emit('leave-room');
+      showLobby();
+      notify('The room could not be unlocked. Please join again.');
+      return;
+    }
+    roomKey = pendingKey;
+    pendingKey = null;
+    sessionVersion++;
+    incomingChain = Promise.resolve();
     joinedSinceConnect = true;
     resetMessages();
     updateRoom(room);
@@ -379,7 +433,7 @@
   function connectionState(connected) {
     document.querySelectorAll('.connection-status').forEach(status => { status.textContent = connected ? 'Connected' : 'Reconnecting…'; status.classList.toggle('connected', connected); });
     $('createRoomBtn').disabled = !connected;
-    input.disabled = !connected || !currentRoom;
+    input.disabled = !connected || !currentRoom || !roomKey;
     $('send-btn').disabled = !connected || !input.value.trim();
     for (const [id, card] of cards) card.disabled = !connected || rooms.get(id).userCount >= rooms.get(id).maxUsers;
     filterRooms();
@@ -389,6 +443,8 @@
     joinedSinceConnect = false;
     connectionState(true);
   });
-  socket.on('disconnect', () => { stopTyping(); connectionState(false); notify('Connection lost. Reconnecting…'); });
+  socket.on('disconnect', () => { showLobby(); connectionState(false); notify('Connection lost. This room session was cleared. Reconnecting…'); });
   socket.on('connect_error', () => connectionState(false));
+  window.addEventListener('pagehide', () => { showLobby(); socket.disconnect(); username = ''; });
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 })();

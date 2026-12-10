@@ -2,6 +2,8 @@
 
 Use the existing room-based product structure: lobby → create/join dialog → conversation.
 
+Every room remains searchable by name, but a shared password is mandatory. Explain the minimum passphrase length beside the create field. Derive encryption keys only on create/join; never delay local message rendering on network confirmation. Clear messages and key references on session end. Room info explains temporary encrypted content and the fact that participants can copy or capture it. Do not promise anonymity, forensic erasure, or audited messenger-level security.
+
 The repository's previous interface and desktop screenshot informed this cleanup: retain room names, hosts, access type, and capacity at a glance; keep chat as the primary task. Replace decorative emoji, floating cards, redundant branding, and repeated mobile overrides with a quiet, consistent interface.
 
 Layout: a compact brand/status bar; introduction; search and create action; room list; brief room-lifecycle note. On mobile, search and create stack. Preserve the original conversation layout: full-width workspace, desktop RTRP rail, compact room header, wide rounded message bubbles, inline sender/time metadata, rounded composer with emoji/send controls, and a room-info side panel. On mobile the rail disappears and room info opens as an overlay. The message area scrolls without overlapping the header, typing status, or composer.
