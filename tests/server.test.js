@@ -110,3 +110,23 @@ test('a populated lobby update replaces 100 full room objects with one summary',
   assert.ok(before / after > 100);
   console.log('100-room fixture: old update ' + before + ' bytes; new update ' + after + ' bytes (' + (before / after).toFixed(1) + 'x smaller JSON payload).');
 });
+
+test('message IDs acknowledge retries without delivering duplicate messages', async t => {
+  const { client } = await fixture(t);
+  const host = await client(); const guest = await client();
+  await create(host);
+  await request(guest, 'join-room', { roomId: 'study room', username: 'Guest' });
+  const messages = []; guest.on('room-message', message => messages.push(message));
+  const value = { text: 'Send once', clientId: 'unique-message-id' };
+  assert.deepEqual(await request(host, 'chat-message', value), { ok: true });
+  assert.deepEqual(await request(host, 'chat-message', value), { ok: true });
+  await request(guest, 'chat-message', 'Barrier');
+  assert.equal(messages.filter(message => message.clientId === value.clientId).length, 1);
+  assert.equal(messages[0].senderId, host.id);
+});
+
+test('a quick conversation is accepted without the previous 20-message restriction', async t => {
+  const { client } = await fixture(t);
+  const host = await client(); await create(host);
+  for (let i = 0; i < 30; i++) assert.deepEqual(await request(host, 'chat-message', 'Short message ' + i), { ok: true });
+});
