@@ -130,8 +130,15 @@ function createChatServer({ externalUrl = process.env.RENDER_EXTERNAL_URL } = {}
       else socket.disconnect(true);
     });
     function lobby() {
-      if (socket.data.roomId || !withinLimit('lists', 10, 10000)) return;
+      if (socket.data.roomId) return;
       socket.join('lobby');
+      if (!withinLimit('lists', 10, 10000)) {
+        if (!socket.data.listTimer) socket.data.listTimer = setTimeout(() => {
+          socket.data.listTimer = null;
+          if (socket.connected) lobby();
+        }, Math.max(1, socket.data.lists[0] + 10000 - Date.now()));
+        return;
+      }
       socket.emit('rooms-list', [...rooms.values()].map(summary));
     }
     lobby();
@@ -185,7 +192,7 @@ function createChatServer({ externalUrl = process.env.RENDER_EXTERNAL_URL } = {}
       if (typeof ack === 'function') ack({ ok: true });
     });
     socket.on('typing', active => { if (typeof active === 'boolean' && (!active || withinLimit('typingEvents', 60, 10000))) typing(socket, active); });
-    socket.on('disconnect', () => leave(socket));
+    socket.on('disconnect', () => { clearTimeout(socket.data.listTimer); leave(socket); });
   });
   return { server, io };
 }

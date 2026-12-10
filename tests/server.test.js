@@ -201,3 +201,14 @@ test('the configured public deployment origin works behind a reverse proxy', asy
   const response = await fetch(f.baseURL);
   assert.ok(response.headers.get('content-security-policy').includes('wss://deployment.example'));
 });
+
+test('rate-limited snapshots do not strand a returning user outside lobby updates', async t => {
+  const f = await fixture(t); const host = await f.client(); const guest = await f.client(); const newcomer = await f.client();
+  await f.create(host);
+  for (let i = 0; i < 30; i++) guest.emit('list-rooms');
+  await f.join(guest); await guest.timeout(3000).emitWithAck('leave-room');
+  const serverSocket = f.io.sockets.sockets.get(guest.id);
+  assert.ok(serverSocket.rooms.has('lobby')); assert.ok(serverSocket.data.listTimer);
+  const changed = once(guest, 'room-changed'); await f.create(newcomer, 'New lobby room');
+  assert.equal((await changed)[0].id, 'new lobby room');
+});
