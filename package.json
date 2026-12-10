@@ -4,7 +4,9 @@
   "description": "Open Chat Application - Real-time Socket.IO chat",
   "main": "rtrpServer.js",
   "scripts": {
-    "start": "node rtrpServer.js"
+    "start": "node rtrpServer.js",
+    "test": "node --test tests/server.test.js",
+    "test:ui": "playwright test"
   },
   "keywords": [],
   "author": "",
@@ -12,5 +14,15 @@
   "dependencies": {
     "express": "^5.2.1",
     "socket.io": "^4.8.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "socket.io-client": "^4.8.4"
+  },
+  "overrides": {
+    "ws": "^8.23.2"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

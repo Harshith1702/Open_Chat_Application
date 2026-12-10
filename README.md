@@ -1,6 +1,6 @@
 # Open Chat - Real-Time Room-Based Chat Application
 
-A real-time chat application with room-based architecture, built with **Node.js**, **Express**, and **Socket.IO**. It supports public and private rooms, typing indicators, and a dark-themed UI that works on mobile, tablet, and desktop.
+A real-time chat application with room-based architecture, built with **Node.js**, **Express**, and **Socket.IO**. It supports public and private rooms, typing indicators, and consistent light and dark themes on mobile, tablet, and desktop.
 
 ---
 
@@ -53,7 +53,9 @@ A real-time chat application with room-based architecture, built with **Node.js*
 ### UI
 - Dark and light themes: follows your system setting by default, toggle to switch, choice saved in your browser
 - Fully responsive design (mobile, tablet, desktop)
-- Smooth animations for room transitions and messages
+- Keyboard-accessible dialogs and inline error feedback
+- Connection status and reconnection feedback
+- A scrolling conversation with the latest 300 messages retained on screen
 - Clear visual hierarchy
 
 ---
@@ -75,7 +77,7 @@ Open_Chat_Application/
 │
 ├── uiLayer/                   # Frontend files
 │   ├── homeView.html          # Main chat interface
-│   ├── design.css             # Styling and animations
+│   ├── design.css             # Shared theme tokens and responsive layout
 │   └── realtime.js            # Client-side Socket.IO logic
 │
 ├── rtrpServer.js              # Express + Socket.IO server
@@ -134,7 +136,7 @@ Open_Chat_Application/
 ## How to Run Locally
 
 ### Prerequisites
-- Node.js (v14 or higher)
+- Node.js (v20 or higher)
 - npm (Node Package Manager)
 
 ### Installation Steps
@@ -164,7 +166,15 @@ npm start
 http://localhost:4000
 ```
 
-By default the server only accepts Socket.IO connections from `http://localhost:4000`. If you host the UI on another origin, set the `ALLOWED_ORIGINS` environment variable to a comma-separated list of allowed origins, e.g. `ALLOWED_ORIGINS=https://myapp.onrender.com`.
+The UI and Socket.IO are served by the same server. For a UI hosted on another origin, set `ALLOWED_ORIGINS` to a comma-separated list of allowed origins, e.g. `ALLOWED_ORIGINS=https://myapp.onrender.com`. Rooms are held in memory and require a single server process; a server restart clears them.
+
+### Validation and performance
+
+Run `npm test` for server integration checks, and `npm run test:ui` for the browser suite (Microsoft Edge must be installed, or change the browser channel in `playwright.config.js`). The browser suite covers both themes at 320, 390, and 1440 pixels, private rooms, messages, reconnecting, and bounded message rendering.
+
+Room membership changes send one room summary to lobby subscribers instead of broadcasting all rooms and user lists to every connection. Passwords stay on the server. Typing events are sent only when typing state changes. Room cards are reused; messages are batched per animation frame and capped at 300. Static CSS and JavaScript support conditional caching for an hour; HTML revalidates.
+
+The integration suite includes a controlled fixture of 100 rooms with 10 members each: the old full-list JSON payload is 55,971 bytes and the summary is 95 bytes. This measures the room-update payload only, not overall page speed. Hosting cold starts, network latency, and deployment capacity require separate measurement.
 
 ---
 

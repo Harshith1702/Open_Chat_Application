@@ -1,493 +1,334 @@
-document.addEventListener("DOMContentLoaded", () => {
-  console.log("Realtime JS loaded");
-  
+﻿(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
   const socket = io();
-
-  // Views
-  const lobbyView = document.getElementById("lobby-view");
-  const chatView = document.getElementById("chat-view");
-
-  // Lobby elements
-  const roomsList = document.getElementById("roomsList");
-  const createRoomBtn = document.getElementById("createRoomBtn");
-  const searchRooms = document.getElementById("searchRooms");
-
-  // Modals
-  const createRoomModal = document.getElementById("createRoomModal");
-  const joinRoomModal = document.getElementById("joinRoomModal");
-  const closeCreateModal = document.getElementById("closeCreateModal");
-  const closeJoinModal = document.getElementById("closeJoinModal");
-
-  // Create room form
-  const newRoomName = document.getElementById("newRoomName");
-  const maxUsers = document.getElementById("maxUsers");
-  const isPrivate = document.getElementById("isPrivate");
-  const passwordGroup = document.getElementById("passwordGroup");
-  const roomPassword = document.getElementById("roomPassword");
-  const confirmCreateRoom = document.getElementById("confirmCreateRoom");
-
-  // Join room form
-  const joinUsername = document.getElementById("joinUsername");
-  const joinPassword = document.getElementById("joinPassword");
-  const joinPasswordGroup = document.getElementById("joinPasswordGroup");
-  const confirmJoinRoom = document.getElementById("confirmJoinRoom");
-
-  // Chat elements
-  const chat = document.getElementById("chat-box");
-  const input = document.getElementById("message-input");
-  const sendBtn = document.getElementById("send-btn");
-  const roomTitle = document.getElementById("roomTitle");
-  const roomSubtitle = document.getElementById("roomSubtitle");
-  const leaveRoomBtn = document.getElementById("leaveRoomBtn");
-  const clearChatBtn = document.getElementById("clearChatBtn");
-  const typingIndicator = document.getElementById("typingIndicator");
-  const emojiBtn = document.getElementById("emojiBtn");
-  const infoBtn = document.getElementById("infoBtn");
-  const infoPanel = document.getElementById("infoPanel");
-  const closeInfo = document.getElementById("closeInfo");
-  const roomInfo = document.getElementById("roomInfo");
-
-  // State
+  const rooms = new Map();
+  const cards = new Map();
+  const lobby = $('lobby-view');
+  const chatView = $('chat-view');
+  const chat = $('chat-box');
+  const scroller = chat.parentElement;
+  const input = $('message-input');
+  const createDialog = $('createRoomModal');
+  const joinDialog = $('joinRoomModal');
+  const timeFormat = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   let currentRoom = null;
-  let currentUsername = "";
-  let selectedRoomForJoin = null;
-  let allRooms = [];
-  let typingTimeout = null;
+  let username = '';
+  let selectedRoom = null;
+  let typing = false;
+  let typingTimer;
+  let noticeTimer;
+  let pendingFrame = 0;
+  let messageQueue = [];
+  let joinedSinceConnect = false;
+  let sending = false;
+  let confirmCallback = null;
 
-  // Theme
-  const themeToggles = document.querySelectorAll(".js-theme-toggle");
-
+  function notify(text) {
+    clearTimeout(noticeTimer);
+    $('notice').textContent = text;
+    $('notice').hidden = false;
+    noticeTimer = setTimeout(() => { $('notice').hidden = true; }, 6000);
+  }
   function setTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("theme", theme);
-    const label = theme === "light" ? "Switch to dark mode" : "Switch to light mode";
-    themeToggles.forEach((btn) => btn.setAttribute("aria-label", label));
-  }
-
-  setTheme(document.documentElement.getAttribute("data-theme") || "dark");
-
-  themeToggles.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const current = document.documentElement.getAttribute("data-theme");
-      setTheme(current === "light" ? "dark" : "light");
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('theme', theme); } catch {}
+    document.querySelectorAll('.js-theme-toggle').forEach(button => {
+      const label = 'Switch to ' + (theme === 'dark' ? 'light' : 'dark') + ' mode';
+      button.setAttribute('aria-label', label);
+      button.title = label;
+      button.querySelector('use').setAttribute('href', theme === 'dark' ? '#i-sun' : '#i-moon');
     });
+  }
+  setTheme(document.documentElement.dataset.theme);
+  document.querySelectorAll('.js-theme-toggle').forEach(button => button.addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')));
+  window.addEventListener('storage', event => { if (event.key === 'theme' && ['light', 'dark'].includes(event.newValue)) setTheme(event.newValue); });
+  document.querySelectorAll('[data-close]').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
+  document.querySelectorAll('dialog').forEach(dialog => {
+    dialog.addEventListener('click', event => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+    });
+    dialog.addEventListener('close', () => { const error = dialog.querySelector('.form-error'); if (error) error.textContent = ''; });
   });
-
-  //---LOBBY FUNCTIONS 
-
-  function displayRooms(rooms) {
-    allRooms = rooms;
-    const filtered = searchRooms.value 
-      ? rooms.filter(r => r.name.toLowerCase().includes(searchRooms.value.toLowerCase()))
-      : rooms;
-
-    roomsList.replaceChildren();
-
-    if (filtered.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "rooms-empty";
-      empty.textContent = "No rooms available. Create one!";
-      roomsList.appendChild(empty);
-      return;
-    }
-
-    filtered.forEach(room => {
-      const isFull = room.users.length >= room.maxUsers;
-      const card = document.createElement("div");
-      card.className = "room-card" + (isFull ? " room-full" : "");
+  function request(event, data) {
+    return new Promise((resolve, reject) => {
+      if (!socket.connected) return reject(new Error('Connection lost. Please wait for reconnection.'));
+      socket.timeout(5000).emit(event, data, (error, result) => {
+        if (error) reject(new Error('No response yet. Check your connection and try again.'));
+        else if (result?.error) reject(new Error(result.error));
+        else resolve(result);
+      });
+    });
+  }
+  function make(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+  function icon(name) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    svg.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-' + name);
+    svg.append(use);
+    return svg;
+  }
+  function upsertCard(room) {
+    let card = cards.get(room.id);
+    if (!card) {
+      card = make('button', 'room-card');
+      card.type = 'button';
       card.dataset.roomId = room.id;
-
-      if (!isFull) {
-        card.tabIndex = 0;
-        card.setAttribute("role", "button");
-        card.setAttribute("aria-label", "Join room " + room.name);
-        card.addEventListener("click", () => handleRoomClick(room.id));
-        card.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            handleRoomClick(room.id);
-          }
-        });
-      }
-
-      const header = document.createElement("div");
-      header.className = "room-card-header";
-
-      const titleWrap = document.createElement("div");
-      const name = document.createElement("div");
-      name.className = "room-name";
-      name.textContent = room.name;
-      const owner = document.createElement("div");
-      owner.className = "room-owner";
-      owner.textContent = "Owner: " + room.owner;
-      titleWrap.append(name, owner);
-
-      const privacy = document.createElement("div");
-      privacy.className = "room-privacy";
-      privacy.textContent = room.isPrivate ? "Private" : "Public";
-
-      header.append(titleWrap, privacy);
-
-      const stats = document.createElement("div");
-      stats.className = "room-stats";
-
-      const count = document.createElement("div");
-      count.className = "room-stat";
-      count.textContent = room.users.length + " / " + room.maxUsers + " users";
-
-      const type = document.createElement("div");
-      type.className = "room-stat";
-      type.textContent = room.isPrivate ? "Password protected" : "Open to anyone";
-
-      stats.append(count, type);
-
-      if (isFull) {
-        const full = document.createElement("div");
-        full.className = "room-stat room-full-label";
-        full.textContent = "FULL";
-        stats.appendChild(full);
-      }
-
+      const header = make('span', 'room-card-header');
+      const title = make('span');
+      title.append(make('span', 'room-name'), make('span', 'room-owner'));
+      header.append(title, make('span', 'room-privacy'));
+      const stats = make('span', 'room-stats');
+      const count = make('span', 'room-stat');
+      count.append(icon('users'), make('span', 'room-count'));
+      stats.append(count, make('span', 'room-availability'));
       card.append(header, stats);
-      roomsList.appendChild(card);
-    });
+      cards.set(room.id, card);
+      $('roomsList').append(card);
+    }
+    const full = room.userCount >= room.maxUsers;
+    card.disabled = full || !socket.connected;
+    card.querySelector('.room-name').textContent = room.name;
+    card.querySelector('.room-owner').textContent = 'Hosted by ' + room.owner;
+    const privacy = card.querySelector('.room-privacy');
+    privacy.replaceChildren();
+    if (room.isPrivate) privacy.append(icon('lock'));
+    privacy.append(document.createTextNode(room.isPrivate ? 'Private' : 'Public'));
+    card.querySelector('.room-count').textContent = room.userCount + ' / ' + room.maxUsers + ' people';
+    card.querySelector('.room-availability').textContent = full ? 'Full' : 'Join room →';
+    card.setAttribute('aria-label', (full ? 'Full room: ' : 'Join room: ') + room.name);
+    return card;
   }
-
-  function handleRoomClick(roomId) {
-    const room = allRooms.find(r => r.id === roomId);
-    if (!room) return;
-
-    selectedRoomForJoin = room;
-    
-    // Show password field if private
-    if (room.isPrivate) {
-      joinPasswordGroup.style.display = 'block';
-    } else {
-      joinPasswordGroup.style.display = 'none';
+  function filterRooms() {
+    const query = $('searchRooms').value.trim().toLowerCase();
+    let visible = 0;
+    for (const [id, card] of cards) {
+      card.hidden = !rooms.get(id).name.toLowerCase().includes(query);
+      if (!card.hidden) visible++;
     }
-
-    joinRoomModal.classList.add('active');
-    joinUsername.focus();
-  };
-
-  // Create room modal
-  createRoomBtn.addEventListener("click", () => {
-    createRoomModal.classList.add('active');
-    newRoomName.focus();
+    $('roomCount').textContent = visible + (visible === 1 ? ' room' : ' rooms');
+    $('roomsEmpty').hidden = visible > 0;
+    $('emptyTitle').textContent = !socket.connected ? 'Reconnecting…' : query ? 'No matching rooms' : 'No rooms yet';
+    $('emptyText').textContent = !socket.connected ? 'Waiting for a connection to Open Chat.' : query ? 'Try a different room name.' : 'Create a room to start chatting.';
+    $('emptyCreateBtn').hidden = !socket.connected || !!query;
+  }
+  $('searchRooms').addEventListener('input', filterRooms);
+  $('roomsList').addEventListener('click', event => {
+    const card = event.target.closest('.room-card');
+    if (!card || card.disabled) return;
+    selectedRoom = rooms.get(card.dataset.roomId);
+    if (!selectedRoom) return;
+    $('joinForm').reset();
+    $('joinUsername').value = username;
+    $('joinDescription').textContent = selectedRoom.name;
+    $('joinPasswordGroup').hidden = !selectedRoom.isPrivate;
+    $('joinPassword').required = selectedRoom.isPrivate;
+    joinDialog.showModal();
+    $('joinUsername').focus();
   });
-
-  closeCreateModal.addEventListener("click", () => {
-    createRoomModal.classList.remove('active');
-    resetCreateForm();
+  function openCreate() {
+    $('createForm').reset();
+    $('createUsername').value = username;
+    $('passwordGroup').hidden = true;
+    $('roomPassword').required = false;
+    createDialog.showModal();
+    $('createUsername').focus();
+  }
+  $('createRoomBtn').addEventListener('click', openCreate);
+  $('emptyCreateBtn').addEventListener('click', openCreate);
+  $('isPrivate').addEventListener('change', () => {
+    $('passwordGroup').hidden = !$('isPrivate').checked;
+    $('roomPassword').required = $('isPrivate').checked;
   });
-
-  closeJoinModal.addEventListener("click", () => {
-    joinRoomModal.classList.remove('active');
-    resetJoinForm();
+  async function submitRoom(event, action) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('.form-submit');
+    if (button.disabled) return;
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    form.querySelector('.form-error').textContent = '';
+    try { await action(); }
+    catch (error) { form.querySelector('.form-error').textContent = error.message; }
+    finally { button.disabled = false; button.textContent = label; }
+  }
+  $('createForm').addEventListener('submit', event => submitRoom(event, async () => {
+    username = $('createUsername').value.trim();
+    await request('create-room', { roomName: $('newRoomName').value.trim(), owner: username, maxUsers: Number($('maxUsers').value), isPrivate: $('isPrivate').checked, password: $('roomPassword').value });
+  }));
+  $('joinForm').addEventListener('submit', event => submitRoom(event, async () => {
+    username = $('joinUsername').value.trim();
+    await request('join-room', { roomId: selectedRoom?.id, username, password: $('joinPassword').value });
+  }));
+  function stopTyping() {
+    clearTimeout(typingTimer);
+    if (typing && socket.connected) socket.emit('typing', false);
+    typing = false;
+  }
+  input.addEventListener('input', () => {
+    if (input.value.trim() && !typing && socket.connected && currentRoom) { socket.emit('typing', true); typing = true; }
+    if (!input.value.trim()) stopTyping();
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(stopTyping, 1200);
+    $('send-btn').disabled = !socket.connected || !input.value.trim() || sending;
   });
-
-  // Toggle password field
-  isPrivate.addEventListener("change", () => {
-    passwordGroup.style.display = isPrivate.checked ? 'block' : 'none';
-  });
-
-  confirmCreateRoom.addEventListener("click", () => {
-    const owner = document.getElementById("createUsername").value.trim();
-    const name = newRoomName.value.trim();
-    const max = parseInt(maxUsers.value);
-
-    if (!owner || owner.length < 2) {
-      alert("Username must be at least 2 characters!");
-      return;
-    }
-
-    if (!name || name.length < 2) {
-      alert("Room name must be at least 2 characters!");
-      return;
-    }
-
-    if (max < 2 || max > 100) {
-      alert("Max users must be between 2 and 100!");
-      return;
-    }
-    
-    const password = isPrivate.checked ? roomPassword.value : "";
-    
-    if (isPrivate.checked && !password) {
-      alert("Password required for private rooms!");
-      return;
-    }
-    currentUsername = owner;
-
-    // Store password for auto-join BEFORE emitting
-    const pendingPassword = password;
-    socket.emit("create-room", { roomName: name, password, isPrivate: isPrivate.checked, maxUsers: max, owner });
-    createRoomModal.classList.remove('active');
-    resetCreateForm();
-
-    // Use a flag instead of stacking once() listeners
-    socket.once("room-created", (createdRoom) => {
-      socket.emit("join-room", {
-        roomId: createdRoom.id,
-        username: currentUsername,
-        password: pendingPassword
-      });
-    });
-  });
-
-  // Join room
-  confirmJoinRoom.addEventListener("click", () => {
-    const username = joinUsername.value.trim();
-    const password = joinPassword.value;
-
-    if (!username || username.length < 2) {
-      alert("Username must be at least 2 characters!");
-      return;
-    }
-
-    if (!selectedRoomForJoin) return;
-    currentUsername = username;
-    socket.emit("join-room", {
-      roomId: selectedRoomForJoin.id,
-      username,
-      password
-    });
-
-    joinRoomModal.classList.remove('active');
-    resetJoinForm();
-  });
-
-  // Search rooms
-  searchRooms.addEventListener("input", () => {
-    displayRooms(allRooms);
-  });
-
-  //---CHAT FUNCTIONS 
-
-  // Send message
-  function sendMessage() {
+  input.addEventListener('blur', stopTyping);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopTyping(); });
+  $('messageForm').addEventListener('submit', async event => {
+    event.preventDefault();
     const text = input.value.trim();
-    if (!text) return;
-
-    socket.emit("chat-message", text);
-    input.value = "";
-
-    // Clear typing timeout on send
-    clearTimeout(typingTimeout);
-    socket.emit("typing", false);
-  }
-
-  sendBtn.addEventListener("click", sendMessage);
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      sendMessage();
-    }
+    if (!text || sending || !currentRoom) return;
+    sending = true;
+    $('send-btn').disabled = true;
+    try {
+      await request('chat-message', text);
+      if (input.value.trim() === text) input.value = '';
+      stopTyping();
+    } catch (error) { notify(error.message); }
+    finally { sending = false; $('send-btn').disabled = !socket.connected || !input.value.trim(); }
   });
-
-  // Typing indicator
-  input.addEventListener("input", () => {
-    socket.emit("typing", true);
-
-    clearTimeout(typingTimeout);
-    typingTimeout = setTimeout(() => {
-      socket.emit("typing", false);
-    }, 1000);
-  });
-
-  // Emoji
-  if (emojiBtn) {
-    emojiBtn.addEventListener("click", () => {
-      input.value += "😀";
-      input.focus();
-    });
-  }
-
-  // Clear chat
-  if (clearChatBtn) {
-    clearChatBtn.addEventListener("click", () => {
-      if (confirm("Clear all messages in this chat?")) {
-        chat.replaceChildren();
-      }
-    });
-  }
-
-  // Leave room with confirmation
-  leaveRoomBtn.addEventListener("click", () => {
-    const isOwner = currentRoom && currentRoom.owner === currentUsername;
-    const message = isOwner 
-      ? "Do you want to exit and delete this room?" 
-      : "Do you want to leave this room?";
-    
-    if (confirm(message)) {
-      leaveRoom();
-    }
-  });
-
-  function leaveRoom() {
-    socket.emit("leave-room");
-    lobbyView.style.display = "block";
-    chatView.style.display = "none";
-    currentRoom = null;
+  function resetMessages() {
+    cancelAnimationFrame(pendingFrame);
+    pendingFrame = 0;
+    messageQueue = [];
     chat.replaceChildren();
+    $('newMessages').hidden = true;
+    $('typingIndicator').textContent = '';
   }
-
-  // Info panel
-  if (infoBtn) {
-    infoBtn.addEventListener("click", () => {
-      infoPanel.classList.add("open");
-    });
+  function showLobby() {
+    stopTyping();
+    currentRoom = null;
+    resetMessages();
+    document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+    chatView.hidden = true;
+    lobby.hidden = false;
+    if (socket.connected) socket.emit('list-rooms');
+    $('createRoomBtn').focus();
   }
-
-  if (closeInfo) {
-    closeInfo.addEventListener("click", () => {
-      infoPanel.classList.remove("open");
-    });
+  function confirmAction(title, description, label, callback) {
+    $('confirmTitle').textContent = title;
+    $('confirmDescription').textContent = description;
+    $('confirmAction').textContent = label;
+    confirmCallback = callback;
+    $('confirmDialog').showModal();
   }
-
-  //---SOCKET EVENTS
-
-  // Rooms list
-  socket.on("rooms-list", (rooms) => {
-    displayRooms(rooms);
+  $('confirmDialog').addEventListener('close', () => {
+    const callback = confirmCallback;
+    confirmCallback = null;
+    if ($('confirmDialog').returnValue === 'confirm') callback?.();
+    $('confirmDialog').returnValue = '';
   });
-  // Joined room
-  socket.on("joined-room", (room) => {
+  $('leaveRoomBtn').addEventListener('click', () => {
+    const owner = currentRoom?.owner === username;
+    confirmAction(owner ? 'Close this room?' : 'Leave this room?', owner ? 'You are the host. This will end the conversation for everyone.' : 'Your messages on this screen will be cleared.', owner ? 'Close room' : 'Leave room', async () => {
+      if (!socket.connected) { showLobby(); return; }
+      try {
+        // No payload: the server accepts the acknowledgement as its first argument.
+        await new Promise((resolve, reject) => socket.timeout(5000).emit('leave-room', error => error ? reject(new Error('Could not leave. Please try again.')) : resolve()));
+        showLobby();
+      } catch (error) { notify(error.message); }
+    });
+  });
+  $('clearChatBtn').addEventListener('click', () => confirmAction('Clear your messages?', 'This only clears messages on this device. Other people keep their messages.', 'Clear messages', () => { resetMessages(); notify('Messages cleared on this device.'); }));
+  function updateRoom(room) {
     currentRoom = room;
-    lobbyView.style.display = "none";
-    chatView.style.display = "flex";
-
-    roomTitle.textContent = room.name;
-    updateRoomSubtitle(room);
-    updateRoomInfo(room);
-  });
-  // Room updated (user count changed)
-  socket.on("room-updated", (room) => {
-  if (currentRoom && currentRoom.id === room.id) {
-    currentRoom = room;
-    updateRoomSubtitle(room);
-    updateRoomInfo(room);
-  }
-  });
-  // Room message with timestamps
-  socket.on("room-message", (msg) => {
-    const div = document.createElement("div");
-
-    if (msg.type === "system") {
-      div.className = "system";
-      const time = new Date(msg.timestamp || Date.now()).toLocaleTimeString('en-US', { 
-        hour: '2-digit', 
-        minute: '2-digit' 
-      });
-      div.textContent = `${msg.text} • ${time}`;
-    } else {
-      const isMine = msg.username === currentUsername;
-      div.className = "message " + (isMine ? "my" : "other");
-
-      const time = new Date(msg.timestamp || Date.now()).toLocaleTimeString('en-US', { 
-        hour: '2-digit', 
-        minute: '2-digit' 
-      });
-
-      const meta = document.createElement("div");
-      meta.className = "message-meta";
-      const who = document.createElement("span");
-      who.textContent = isMine ? "You" : msg.username;
-      const timeEl = document.createElement("span");
-      timeEl.className = "message-time";
-      timeEl.textContent = time;
-      meta.append(who, timeEl);
-
-      const body = document.createElement("div");
-      body.textContent = msg.text;
-
-      div.append(meta, body);
+    $('roomTitle').textContent = room.name;
+    $('roomSubtitle').textContent = room.userCount + ' / ' + room.maxUsers + ' people · ' + (room.isPrivate ? 'Private room' : 'Public room');
+    const content = document.createDocumentFragment();
+    for (const [label, value] of [['Host', room.owner], ['Access', room.isPrivate ? 'Password required' : 'Open to anyone'], ['Capacity', room.userCount + ' / ' + room.maxUsers]]) {
+      const row = make('p'); row.append(make('span', 'muted', label), make('span', '', value)); content.append(row);
     }
-
-    chat.appendChild(div);
-    chat.scrollTop = chat.scrollHeight;
-  });
-  // Typing users
-  socket.on("typing-users", (users) => {
-    const others = users.filter(u => u !== currentUsername);
-    
-    if (others.length === 0) {
-      typingIndicator.textContent = "";
-    } else if (others.length === 1) {
-      typingIndicator.textContent = `${others[0]} is typing...`;
-    } else {
-      typingIndicator.textContent = `${others.length} people are typing...`;
+    content.append(make('h3', '', 'People in this room'));
+    const list = make('ul');
+    for (const user of room.users) list.append(make('li', '', user.username + (user.username === room.owner ? ' · Host' : '')));
+    content.append(list);
+    $('roomInfo').replaceChildren(content);
+  }
+  $('infoBtn').addEventListener('click', () => $('infoPanel').showModal());
+  const scrollBottom = () => { scroller.scrollTop = scroller.scrollHeight; $('newMessages').hidden = true; };
+  $('newMessages').addEventListener('click', scrollBottom);
+  scroller.addEventListener('scroll', () => { if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80) $('newMessages').hidden = true; }, { passive: true });
+  function flushMessages() {
+    pendingFrame = 0;
+    const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const ownMessage = messageQueue.some(msg => msg.type === 'user' && msg.username === username);
+    const fragment = document.createDocumentFragment();
+    for (const msg of messageQueue.slice(-300)) {
+      let element;
+      if (msg.type === 'system') element = make('p', 'system', msg.text);
+      else {
+        element = make('div', 'message' + (msg.username === username ? ' my' : ''));
+        const meta = make('div', 'message-meta');
+        meta.append(make('span', '', msg.username === username ? 'You' : msg.username), make('span', 'message-time', timeFormat.format(new Date(msg.timestamp))));
+        element.append(meta, make('div', '', msg.text));
+      }
+      fragment.append(element);
     }
+    messageQueue = [];
+    const trimmed = Math.max(0, chat.childElementCount + fragment.childElementCount - 300);
+    const anchor = chat.children[trimmed];
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    chat.append(fragment);
+    while (chat.childElementCount > 300) chat.firstElementChild.remove();
+    if (nearBottom || ownMessage) scrollBottom();
+    else {
+      if (anchor?.isConnected) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+      $('newMessages').hidden = false;
+    }
+  }
+  socket.on('room-message', msg => {
+    if (!currentRoom) return;
+    messageQueue.push(msg);
+    if (messageQueue.length > 300) messageQueue.shift();
+    if (!pendingFrame) pendingFrame = requestAnimationFrame(flushMessages);
   });
-  // Error
-  socket.on("error", (msg) => {
-    alert(msg);
+  socket.on('rooms-list', list => {
+    const incoming = new Set(list.map(room => room.id));
+    for (const [id, card] of cards) if (!incoming.has(id)) { card.remove(); cards.delete(id); rooms.delete(id); }
+    for (const room of list) { rooms.set(room.id, room); upsertCard(room); }
+    filterRooms();
   });
-  // When owner deletes the room
-  socket.on("room-deleted", (roomId) => {
-    if(currentRoom && currentRoom.id === roomId) {
-     const div = document.createElement("div");
-     div.className = "system";
-     div.textContent = "Room was deleted by the owner.";
-     chat.appendChild(div);
-      
-     setTimeout(() => {
-       lobbyView.style.display = "block";
-       chatView.style.display = "none";
-       currentRoom = null;
-       chat.replaceChildren();
-     }, 2000);
-   }
- });
-
-  //---HELPER FUNCTIONS
-
-  function updateRoomSubtitle(room) {
-    roomSubtitle.textContent = `${room.users.length} / ${room.maxUsers} users`;
+  socket.on('room-changed', room => { rooms.set(room.id, room); upsertCard(room); filterRooms(); });
+  socket.on('room-removed', id => { cards.get(id)?.remove(); cards.delete(id); rooms.delete(id); filterRooms(); });
+  socket.on('joined-room', room => {
+    joinedSinceConnect = true;
+    resetMessages();
+    updateRoom(room);
+    createDialog.close(); joinDialog.close();
+    $('roomPassword').value = ''; $('joinPassword').value = '';
+    lobby.hidden = true; chatView.hidden = false;
+    input.disabled = false;
+    input.value = '';
+    input.focus();
+  });
+  socket.on('room-updated', room => { if (room.id === currentRoom?.id) updateRoom(room); });
+  socket.on('typing-users', users => {
+    const others = users.filter(user => user !== username);
+    $('typingIndicator').textContent = others.length === 1 ? others[0] + ' is typing…' : others.length ? others.length + ' people are typing…' : '';
+  });
+  socket.on('room-deleted', id => { if (currentRoom?.id === id) { showLobby(); notify('The host left and closed this room.'); } });
+  function connectionState(connected) {
+    document.querySelectorAll('.connection-status').forEach(status => { status.textContent = connected ? 'Connected' : 'Reconnecting…'; status.classList.toggle('connected', connected); });
+    $('createRoomBtn').disabled = !connected;
+    input.disabled = !connected || !currentRoom;
+    $('send-btn').disabled = !connected || !input.value.trim();
+    for (const [id, card] of cards) card.disabled = !connected || rooms.get(id).userCount >= rooms.get(id).maxUsers;
+    filterRooms();
   }
-
-  function updateRoomInfo(room) {
-    roomInfo.replaceChildren();
-
-    const rows = [
-      ["Room:", room.name],
-      ["Owner:", room.owner],
-      ["Users:", `${room.users.length} / ${room.maxUsers}`],
-      ["Type:", room.isPrivate ? "Private" : "Public"]
-    ];
-
-    rows.forEach(([label, value]) => {
-      const p = document.createElement("p");
-      const strong = document.createElement("strong");
-      strong.textContent = label + " ";
-      p.append(strong, document.createTextNode(value));
-      roomInfo.appendChild(p);
-    });
-
-    const hr = document.createElement("hr");
-    hr.className = "info-separator";
-
-    const foot = document.createElement("p");
-    foot.className = "room-info-foot";
-    foot.textContent = "Real-time Socket.IO chat";
-
-    roomInfo.append(hr, foot);
-  }
-
-  function resetCreateForm() {
-    document.getElementById("createUsername").value = "";
-    newRoomName.value = "";
-    maxUsers.value = "10";
-    isPrivate.checked = false;
-    roomPassword.value = "";
-    passwordGroup.style.display = "none";
-  }
-
-  function resetJoinForm() {
-    joinUsername.value = "";
-    joinPassword.value = "";
-    joinPasswordGroup.style.display = "none";
-    selectedRoomForJoin = null;
-  }
-
-  console.log("Realtime chat initialized");
-});
+  socket.on('connect', () => {
+    if (joinedSinceConnect) { showLobby(); notify('Reconnected. Join a room to continue; messages are not saved.'); }
+    joinedSinceConnect = false;
+    connectionState(true);
+  });
+  socket.on('disconnect', () => { stopTyping(); connectionState(false); notify('Connection lost. Reconnecting…'); });
+  socket.on('connect_error', () => connectionState(false));
+})();
