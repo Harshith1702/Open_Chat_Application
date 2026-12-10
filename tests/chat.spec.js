@@ -1,5 +1,33 @@
 ﻿const { test, expect } = require('@playwright/test');
 const { io } = require('socket.io-client');
+async function probeSocket(page) {
+  await page.route('**/socket.io/socket.io.js', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: await response.text() + `;const realIO = io;
+      window.io = (...args) => {
+        const socket = realIO(...args); window.__chatSocket = socket;
+        const originalOn = socket.on;
+        socket.on = function(event, handler) {
+          return originalOn.call(this, event, event === 'room-message' ? message => {
+            if (window.__delayDelivery && message.senderId === socket.id) setTimeout(() => handler(message), 1500);
+            else handler(message);
+          } : handler);
+        };
+        const originalEmit = socket.emit;
+        socket.emit = function(event, ...values) {
+          if (event === 'chat-message') {
+            if (window.__rejectNext) { values[0] = { ...values[0], text: '' }; window.__rejectNext = false; }
+            if (window.__delayDelivery) {
+              const callback = values[values.length - 1];
+              values[values.length - 1] = (...reply) => setTimeout(() => callback(...reply), 1500);
+            }
+          }
+          return originalEmit.call(this, event, ...values);
+        };
+        return socket;
+      };` });
+  });
+}
 async function ready(page) {
   await page.goto('/');
   await expect(page.getByRole('button', { name: 'Create room', exact: true })).toBeEnabled();
@@ -124,4 +152,38 @@ test('reconnection returns safely to the lobby', async ({ page, context }) => {
   await context.setOffline(false);
   await expect(page.locator('#lobby-view')).toBeVisible({ timeout: 15000 });
   await expect(page.locator('#createRoomBtn')).toBeEnabled();
+});
+
+test('send renders synchronously and supports consecutive messages while delivery is delayed', async ({ page }) => {
+  await probeSocket(page);
+  await ready(page); await create(page, 'Latency test');
+  const result = await page.evaluate(() => {
+    window.__delayDelivery = true;
+    const input = document.querySelector('#message-input');
+    const form = document.querySelector('#messageForm');
+    const start = performance.now();
+    for (const text of ['First message', 'Second message']) {
+      input.value = text; input.dispatchEvent(new Event('input')); form.requestSubmit();
+      if (input.value !== '') throw new Error('Composer did not clear immediately');
+    }
+    return { count: document.querySelectorAll('.message.my').length, elapsed: performance.now() - start };
+  });
+  expect(result.count).toBe(2);
+  console.log('Two sends rendered locally in ' + result.elapsed.toFixed(1) + 'ms with echoes/acknowledgements delayed 1500ms.');
+  await expect(page.locator('.message-delivery').filter({ hasText: 'Sending' })).toHaveCount(0);
+  await expect(page.locator('.message.my')).toHaveCount(2);
+  await expect(page.locator('.message.my').last()).toContainText('Second message');
+});
+
+test('rejected optimistic message stays visible with a working retry', async ({ page }) => {
+  await probeSocket(page);
+  await ready(page); await create(page, 'Retry test');
+  await page.evaluate(() => { window.__rejectNext = true; });
+  await page.getByLabel('Message', { exact: true }).fill('Keep this message');
+  await page.locator('#send-btn').click();
+  await expect(page.locator('.message-failed')).toContainText('Keep this message');
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.locator('.message-failed')).toHaveCount(0);
+  await expect(page.locator('.message.my')).toHaveCount(1);
+  await expect(page.locator('.message-delivery')).toBeEmpty();
 });

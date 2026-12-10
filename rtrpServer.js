@@ -68,6 +68,7 @@ function createChatServer() {
   io.on('connection', socket => {
     socket.data.requests = [];
     socket.data.messages = [];
+    socket.data.sentIds = new Map();
     const fail = (ack, error) => { if (typeof ack === 'function') ack({ error }); };
     function withinLimit(key, limit, duration) {
       const now = Date.now();
@@ -116,10 +117,20 @@ function createChatServer() {
     });
     socket.on('leave-room', ack => { leave(socket); lobby(); if (typeof ack === 'function') ack({ ok: true }); });
     socket.on('chat-message', (value, ack) => {
-      const text = clean(value, 1, 2000);
+      const text = clean(typeof value === 'string' ? value : value?.text, 1, 2000);
+      const clientId = typeof value === 'object' && value !== null ? value.clientId : undefined;
       if (!socket.data.roomId || !text) return fail(ack, 'Enter a message of up to 2,000 characters.');
-      if (!withinLimit('messages', 20, 10000)) return fail(ack, "You're sending quickly. Wait a moment and try again.");
-      io.to(channel(socket.data.roomId)).emit('room-message', { type: 'user', username: socket.data.username, text, timestamp: Date.now() });
+      if (typeof value !== 'string' && (typeof clientId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(clientId))) return fail(ack, 'Invalid message identifier.');
+      if (clientId && socket.data.sentIds.get(clientId) === socket.data.roomId) {
+        if (typeof ack === 'function') ack({ ok: true });
+        return;
+      }
+      if (!withinLimit('messages', 60, 10000)) return fail(ack, "You're sending quickly. Wait a moment and try again.");
+      if (clientId) {
+        socket.data.sentIds.set(clientId, socket.data.roomId);
+        if (socket.data.sentIds.size > 300) socket.data.sentIds.delete(socket.data.sentIds.keys().next().value);
+      }
+      io.to(channel(socket.data.roomId)).emit('room-message', { type: 'user', username: socket.data.username, senderId: socket.id, clientId, text, timestamp: Date.now() });
       typing(socket, false);
       if (typeof ack === 'function') ack({ ok: true });
     });

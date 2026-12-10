@@ -21,7 +21,7 @@
   let pendingFrame = 0;
   let messageQueue = [];
   let joinedSinceConnect = false;
-  let sending = false;
+  const outgoing = new Map();
   let confirmCallback = null;
 
   function notify(text) {
@@ -32,7 +32,8 @@
   }
   function setTheme(theme) {
     document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem('theme', theme); } catch {}
+    try { localStorage.setItem('theme', theme); }
+    catch (error) { console.warn('Theme preference stays in this tab because browser storage is unavailable.', error); }
     document.querySelectorAll('.js-theme-toggle').forEach(button => {
       const label = 'Switch to ' + (theme === 'dark' ? 'light' : 'dark') + ' mode';
       button.setAttribute('aria-label', label);
@@ -179,27 +180,67 @@
     if (!input.value.trim()) stopTyping();
     clearTimeout(typingTimer);
     typingTimer = setTimeout(stopTyping, 1200);
-    $('send-btn').disabled = !socket.connected || !input.value.trim() || sending;
+    $('send-btn').disabled = !socket.connected || !input.value.trim();
   });
   input.addEventListener('blur', stopTyping);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopTyping(); });
-  $('messageForm').addEventListener('submit', async event => {
+  function setDelivery(clientId, state, error) {
+    const entry = outgoing.get(clientId);
+    if (!entry || entry.state === 'sent') return;
+    entry.state = state;
+    const status = entry.element?.querySelector('.message-delivery');
+    if (!status) return;
+    status.replaceChildren();
+    entry.element.classList.toggle('message-failed', state === 'failed');
+    if (state === 'pending') status.textContent = 'Sending…';
+    if (state === 'failed') {
+      status.append(document.createTextNode('Not sent. '));
+      const retry = make('button', 'retry-message', 'Retry');
+      retry.type = 'button';
+      retry.addEventListener('click', () => deliver(entry.message));
+      status.append(retry);
+      status.title = error || 'Check your connection and retry.';
+    }
+  }
+  async function deliver(message) {
+    const entry = outgoing.get(message.clientId);
+    if (!entry || entry.state === 'sent' || entry.inFlight) return;
+    entry.inFlight = true;
+    setDelivery(message.clientId, 'pending');
+    try {
+      await request('chat-message', { text: message.text, clientId: message.clientId });
+      setDelivery(message.clientId, 'sent');
+    } catch (error) {
+      setDelivery(message.clientId, 'failed', error.message);
+    } finally { entry.inFlight = false; }
+  }
+  $('messageForm').addEventListener('submit', event => {
     event.preventDefault();
     const text = input.value.trim();
-    if (!text || sending || !currentRoom) return;
-    sending = true;
+    if (!text || !currentRoom) return;
+    if (!socket.connected) { notify('Connection lost. Please wait for reconnection.'); return; }
+    const clientId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    const message = { type: 'user', username, text, clientId, senderId: socket.id, timestamp: Date.now() };
+    outgoing.set(message.clientId, { message, state: 'pending', inFlight: false });
+    input.value = '';
     $('send-btn').disabled = true;
-    try {
-      await request('chat-message', text);
-      if (input.value.trim() === text) input.value = '';
-      stopTyping();
-    } catch (error) { notify(error.message); }
-    finally { sending = false; $('send-btn').disabled = !socket.connected || !input.value.trim(); }
+    stopTyping();
+    cancelAnimationFrame(pendingFrame);
+    messageQueue.push(message);
+    flushMessages();
+    input.focus();
+    deliver(message);
+  });
+  $('emojiBtn').addEventListener('click', () => {
+    input.setRangeText('😀', input.selectionStart, input.selectionEnd, 'end');
+    input.dispatchEvent(new Event('input'));
+    input.focus();
   });
   function resetMessages() {
     cancelAnimationFrame(pendingFrame);
     pendingFrame = 0;
     messageQueue = [];
+    outgoing.clear();
     chat.replaceChildren();
     $('newMessages').hidden = true;
     $('typingIndicator').textContent = '';
@@ -253,7 +294,13 @@
     content.append(list);
     $('roomInfo').replaceChildren(content);
   }
-  $('infoBtn').addEventListener('click', () => $('infoPanel').showModal());
+  $('infoBtn').addEventListener('click', () => {
+    const panel = $('infoPanel');
+    if (panel.open) panel.close();
+    else if (matchMedia('(max-width: 768px)').matches) panel.showModal();
+    else panel.show();
+  });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && $('infoPanel').open) $('infoPanel').close(); });
   const scrollBottom = () => { scroller.scrollTop = scroller.scrollHeight; $('newMessages').hidden = true; };
   $('newMessages').addEventListener('click', scrollBottom);
   scroller.addEventListener('scroll', () => { if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80) $('newMessages').hidden = true; }, { passive: true });
@@ -264,12 +311,18 @@
     const fragment = document.createDocumentFragment();
     for (const msg of messageQueue.slice(-300)) {
       let element;
-      if (msg.type === 'system') element = make('p', 'system', msg.text);
+      if (msg.type === 'system') element = make('p', 'system', msg.text + ' · ' + timeFormat.format(new Date(msg.timestamp)));
       else {
         element = make('div', 'message' + (msg.username === username ? ' my' : ''));
         const meta = make('div', 'message-meta');
         meta.append(make('span', '', msg.username === username ? 'You' : msg.username), make('span', 'message-time', timeFormat.format(new Date(msg.timestamp))));
         element.append(meta, make('div', '', msg.text));
+        const entry = outgoing.get(msg.clientId);
+        if (entry) {
+          element.dataset.clientId = msg.clientId;
+          entry.element = element;
+          element.append(make('span', 'message-delivery', 'Sending…'));
+        }
       }
       fragment.append(element);
     }
@@ -278,7 +331,10 @@
     const anchor = chat.children[trimmed];
     const anchorTop = anchor?.getBoundingClientRect().top;
     chat.append(fragment);
-    while (chat.childElementCount > 300) chat.firstElementChild.remove();
+    while (chat.childElementCount > 300) {
+      outgoing.delete(chat.firstElementChild.dataset.clientId);
+      chat.firstElementChild.remove();
+    }
     if (nearBottom || ownMessage) scrollBottom();
     else {
       if (anchor?.isConnected) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
@@ -287,6 +343,10 @@
   }
   socket.on('room-message', msg => {
     if (!currentRoom) return;
+    if (msg.senderId === socket.id && outgoing.has(msg.clientId)) {
+      setDelivery(msg.clientId, 'sent');
+      return;
+    }
     messageQueue.push(msg);
     if (messageQueue.length > 300) messageQueue.shift();
     if (!pendingFrame) pendingFrame = requestAnimationFrame(flushMessages);
