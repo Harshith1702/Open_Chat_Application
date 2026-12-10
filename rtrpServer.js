@@ -4,14 +4,51 @@ const path = require('node:path');
 const { timingSafeEqual } = require('node:crypto');
 const { Server } = require('socket.io');
 
-function createChatServer() {
+function createChatServer({ externalUrl = process.env.RENDER_EXTERNAL_URL } = {}) {
   const app = express();
   app.disable('x-powered-by');
-  app.use((_req, res, next) => { res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('X-Content-Type-Options', 'nosniff'); next(); });
+  const deployment = externalUrl ? new URL(externalUrl) : null;
+  if (deployment && !['http:', 'https:'].includes(deployment.protocol)) throw new Error('The deployment URL must use HTTP or HTTPS.');
+  const publicOrigin = deployment?.origin || null;
+  function requestHost(req) {
+    if (typeof req.headers.host !== 'string' || !req.headers.host) return null;
+    try {
+      const url = new URL('http://' + req.headers.host);
+      if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) return null;
+      if (!/^[a-z0-9.-]+$/i.test(url.hostname) && !/^\[[a-f0-9:]+\]$/i.test(url.hostname)) return null;
+      return url.host;
+    } catch { return null; }
+  }
+  app.use((req, res, next) => {
+    const host = requestHost(req);
+    if (!host) return res.status(400).end('Invalid host');
+    const socketHosts = [...new Set([host, ...(publicOrigin ? [new URL(publicOrigin).host] : [])])];
+    const socketSources = socketHosts.flatMap(value => ['ws://' + value, 'wss://' + value]).join(' ');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' " + socketSources + "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    next();
+  });
   const server = http.createServer(app);
   const rooms = new Map();
   const origin = (process.env.ALLOWED_ORIGINS || 'http://localhost:4000').split(',').map(s => s.trim());
-  const io = new Server(server, { maxHttpBufferSize: 16 * 1024, cors: { origin } });
+  if (publicOrigin) origin.push(publicOrigin);
+  const io = new Server(server, {
+    maxHttpBufferSize: 16 * 1024,
+    cors: { origin },
+    allowRequest(req, done) {
+      const supplied = req.headers.origin;
+      if (!supplied) return done(null, true); // Non-browser clients still require room credentials.
+      try {
+        const parsed = new URL(supplied);
+        const allowed = ['http:', 'https:'].includes(parsed.protocol) && parsed.origin === supplied && (parsed.host === requestHost(req) || origin.includes(parsed.origin));
+        done(null, allowed);
+      } catch { done(null, false); }
+    }
+  });
+  io.engine.on('headers', headers => { headers['Cache-Control'] = 'no-store'; headers['X-Content-Type-Options'] = 'nosniff'; });
   app.use(express.static(path.join(__dirname, 'uiLayer'), {
     maxAge: '1h', setHeaders(res, file) { if (file.endsWith('.html')) res.setHeader('Cache-Control', 'no-store'); }
   }));
@@ -76,6 +113,9 @@ function createChatServer() {
     socket.data.requests = [];
     socket.data.messages = [];
     socket.data.sentIds = new Map();
+    socket.data.packets = [];
+    socket.data.lists = [];
+    socket.data.typingEvents = [];
     const fail = (ack, error) => { if (typeof ack === 'function') ack({ error }); };
     function withinLimit(key, limit, duration) {
       const now = Date.now();
@@ -85,8 +125,12 @@ function createChatServer() {
       recent.push(now);
       return true;
     }
+    socket.use((_packet, next) => {
+      if (withinLimit('packets', 240, 10000)) next();
+      else socket.disconnect(true);
+    });
     function lobby() {
-      if (socket.data.roomId) return;
+      if (socket.data.roomId || !withinLimit('lists', 10, 10000)) return;
       socket.join('lobby');
       socket.emit('rooms-list', [...rooms.values()].map(summary));
     }
@@ -140,7 +184,7 @@ function createChatServer() {
       typing(socket, false);
       if (typeof ack === 'function') ack({ ok: true });
     });
-    socket.on('typing', active => { if (typeof active === 'boolean') typing(socket, active); });
+    socket.on('typing', active => { if (typeof active === 'boolean' && (!active || withinLimit('typingEvents', 60, 10000))) typing(socket, active); });
     socket.on('disconnect', () => leave(socket));
   });
   return { server, io };
